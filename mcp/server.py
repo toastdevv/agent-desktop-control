@@ -1,0 +1,2906 @@
+#!/usr/bin/env python3
+"""Local FastMCP server for human-like OS-level control over Hyprland (Wayland)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import math
+import os
+import random
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from fastmcp import FastMCP
+from fastmcp.utilities.types import Image as FastMCPImage
+from PIL import Image, ImageDraw, ImageFont
+
+SERVER_VERSION = "1.6.0"
+SERVER_FILE = Path(__file__).resolve()
+SERVER_STARTED_AT = int(time.time())
+SERVER_LOADED_MTIME = SERVER_FILE.stat().st_mtime
+
+DEFAULT_PLUGIN_ID = "toastdevv.agent-desktop-control"
+
+
+def _default_runtime_dir() -> Path:
+    """Resolve the runtime directory for kill-switch and widget state files."""
+    override = os.environ.get("AGENT_CONTROL_RUNTIME_DIR", "").strip()
+    if override:
+        return Path(override)
+    base = os.environ.get("XDG_RUNTIME_DIR", "").strip() or "/tmp"
+    return Path(base) / "agent-control"
+
+
+def _default_plugin_id() -> str:
+    """Resolve the Omarchy plugin ID used for IPC refreshes."""
+    return os.environ.get("AGENT_CONTROL_PLUGIN_ID", "").strip() or DEFAULT_PLUGIN_ID
+
+
+RUNTIME_DIR = _default_runtime_dir()
+STOP_FILE = RUNTIME_DIR / "stop"
+STATE_FILE = RUNTIME_DIR / "state.json"
+PLUGIN_ID = _default_plugin_id()
+ABORTED_MSG = "ABORTED_BY_USER"
+SAFE_OFFSET_THRESHOLD_PX = 28
+
+_BROWSER_CLASS_KEYWORDS = (
+    "brave",
+    "chromium",
+    "chrome",
+    "firefox",
+    "zen",
+    "vivaldi",
+    "librewolf",
+    "floorp",
+    "opera",
+    "helium",
+    "epiphany",
+    "edge",
+    "waterfox",
+)
+
+_TERMINAL_CLASS_KEYWORDS = (
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "konsole",
+    "xterm",
+    "urxvt",
+)
+
+_BUTTON_CODES = {
+    "left": "0xC0",
+    "right": "0xC1",
+    "middle": "0xC2",
+}
+
+_BUTTON_DOWN_CODES = {
+    "left": "0x40",
+    "right": "0x41",
+    "middle": "0x42",
+}
+
+_BUTTON_UP_CODES = {
+    "left": "0x80",
+    "right": "0x81",
+    "middle": "0x82",
+}
+
+_SCROLL_DIRS = {
+    "up": (0, 1),
+    "down": (0, -1),
+    "right": (1, 0),
+    "left": (-1, 0),
+}
+
+# Verified against /usr/include/linux/input-event-codes.h
+_MOD_CODES = {
+    "CTRL": 29,
+    "CONTROL": 29,
+    "LCTRL": 29,
+    "LEFTCTRL": 29,
+    "RCTRL": 97,
+    "RIGHTCTRL": 97,
+    "SHIFT": 42,
+    "LSHIFT": 42,
+    "LEFTSHIFT": 42,
+    "RSHIFT": 54,
+    "RIGHTSHIFT": 54,
+    "ALT": 56,
+    "LALT": 56,
+    "LEFTALT": 56,
+    "RALT": 100,
+    "RIGHTALT": 100,
+    "ALTGR": 100,
+    "SUPER": 125,
+    "META": 125,
+    "WIN": 125,
+    "MOD4": 125,
+    "LMETA": 125,
+    "LEFTMETA": 125,
+    "RMETA": 126,
+    "RIGHTMETA": 126,
+    "RSUPER": 126,
+}
+
+_KEY_CODES = {
+    # Letters
+    "a": 30,
+    "b": 48,
+    "c": 46,
+    "d": 32,
+    "e": 18,
+    "f": 33,
+    "g": 34,
+    "h": 35,
+    "i": 23,
+    "j": 36,
+    "k": 37,
+    "l": 38,
+    "m": 50,
+    "n": 49,
+    "o": 24,
+    "p": 25,
+    "q": 16,
+    "r": 19,
+    "s": 31,
+    "t": 20,
+    "u": 22,
+    "v": 47,
+    "w": 17,
+    "x": 45,
+    "y": 21,
+    "z": 44,
+    # Digits
+    "1": 2,
+    "2": 3,
+    "3": 4,
+    "4": 5,
+    "5": 6,
+    "6": 7,
+    "7": 8,
+    "8": 9,
+    "9": 10,
+    "0": 11,
+    # Navigation & editing
+    "esc": 1,
+    "escape": 1,
+    "backspace": 14,
+    "tab": 15,
+    "enter": 28,
+    "return": 28,
+    "space": 57,
+    "capslock": 58,
+    "caps_lock": 58,
+    "home": 102,
+    "up": 103,
+    "pageup": 104,
+    "page_up": 104,
+    "prior": 104,
+    "left": 105,
+    "right": 106,
+    "end": 107,
+    "down": 108,
+    "pagedown": 109,
+    "page_down": 109,
+    "next": 109,
+    "insert": 110,
+    "ins": 110,
+    "delete": 111,
+    "del": 111,
+    # Punctuation & keypad
+    "minus": 12,
+    "-": 12,
+    "kp_subtract": 74,
+    "kpminus": 74,
+    "equal": 13,
+    "=": 13,
+    "kp_add": 78,
+    "kpplus": 78,
+    "leftbrace": 26,
+    "bracketleft": 26,
+    "[": 26,
+    "rightbrace": 27,
+    "bracketright": 27,
+    "]": 27,
+    "semicolon": 39,
+    ";": 39,
+    "apostrophe": 40,
+    "'": 40,
+    "grave": 41,
+    "backtick": 41,
+    "`": 41,
+    "backslash": 43,
+    "\\": 43,
+    "comma": 51,
+    ",": 51,
+    "dot": 52,
+    "period": 52,
+    ".": 52,
+    "slash": 53,
+    "/": 53,
+    "kp_decimal": 83,
+    "kpdot": 83,
+    "kp_enter": 96,
+    "kpenter": 96,
+    # Function keys
+    "f1": 59,
+    "f2": 60,
+    "f3": 61,
+    "f4": 62,
+    "f5": 63,
+    "f6": 64,
+    "f7": 65,
+    "f8": 66,
+    "f9": 67,
+    "f10": 68,
+    "f11": 87,
+    "f12": 88,
+}
+
+mcp = FastMCP(
+    "hyprland-desktop",
+    instructions=(
+        "OS-level control for Hyprland (Wayland) on Omarchy Quattro. "
+        "Check get_desktop_state().server.stale if schemas look outdated, and use "
+        "switch_workspace/focus_window/list_windows for navigation. "
+        "Prefer run_actions to batch multi-step click/drag/type/key/scroll sequences into one turn, "
+        "find_text or click_text to locate buttons by OCR without pixel math, "
+        "screenshot(region=..., grid=True) (JPEG default when downscaling) to shrink context and read coordinates, "
+        "fast=True or cadence='minimal' for routine clicks/bursts, and stop immediately on ABORTED_BY_USER."
+    ),
+)
+
+
+def is_stopped() -> bool:
+    """Return True if the kill-switch lockfile (STOP_FILE) exists."""
+    return STOP_FILE.exists()
+
+
+def _interruptible_sleep(seconds: float, chunk: float = 0.02) -> bool:
+    """Sleep in small increments, aborting immediately if STOP_FILE appears.
+
+    Returns True if aborted by the kill-switch, False if the sleep completed.
+    """
+    if is_stopped():
+        return True
+    if seconds <= 0:
+        return False
+
+    deadline = time.monotonic() + seconds
+    while True:
+        if is_stopped():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(chunk, remaining))
+        if is_stopped():
+            return True
+
+
+def _desktop_env() -> dict[str, str]:
+    """Build environment ensuring YDOTOOL_SOCKET and HYPRLAND_INSTANCE_SIGNATURE."""
+    env = os.environ.copy()
+    uid = os.getuid()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+
+    if not env.get("YDOTOOL_SOCKET"):
+        for candidate in (
+            Path(runtime_dir) / ".ydotool_socket",
+            Path("/tmp/.ydotool_socket"),
+        ):
+            if candidate.exists():
+                env["YDOTOOL_SOCKET"] = str(candidate)
+                break
+
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = Path(runtime_dir) / "hypr"
+        if hypr_dir.is_dir():
+            sockets = sorted(
+                hypr_dir.glob("*/.socket.sock"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if sockets:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sockets[0].parent.name
+
+    return env
+
+
+def _run_cmd(
+    args: list[str],
+    binary: bool = False,
+    check: bool = True,
+    input_data: str | bytes | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """Run a desktop subprocess and surface stderr/stdout on failure."""
+    if binary and isinstance(input_data, str):
+        payload: str | bytes | None = input_data.encode("utf-8")
+    elif not binary and isinstance(input_data, bytes):
+        payload = input_data.decode("utf-8", errors="replace")
+    else:
+        payload = input_data
+
+    proc = subprocess.run(
+        args,
+        env=_desktop_env(),
+        input=payload,
+        capture_output=True,
+        text=not binary,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        stderr = (
+            proc.stderr.decode("utf-8", errors="replace")
+            if isinstance(proc.stderr, bytes)
+            else (proc.stderr or "")
+        ).strip()
+        stdout = (
+            proc.stdout.decode("utf-8", errors="replace")
+            if isinstance(proc.stdout, bytes)
+            else (proc.stdout or "")
+        ).strip()
+        details = " | ".join(part for part in (stderr, stdout) if part)
+        msg = f"Command {args!r} failed with exit status {proc.returncode}"
+        if details:
+            msg += f": {details}"
+        raise RuntimeError(msg)
+    return proc
+
+
+def _wl_copy(text: str) -> None:
+    """Copy UTF-8 text to Wayland clipboard without hanging on wl-copy's forked daemon."""
+    proc = subprocess.run(
+        ["wl-copy"],
+        env=_desktop_env(),
+        input=text.encode("utf-8"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=5,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"wl-copy failed with exit status {proc.returncode}")
+
+
+def _hypr_socket_path() -> Path | None:
+    """Locate the active Hyprland .socket.sock Unix domain socket."""
+    env = _desktop_env()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sig = env.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        candidate = Path(runtime_dir) / "hypr" / sig / ".socket.sock"
+        if candidate.exists():
+            return candidate
+
+    hypr_dir = Path(runtime_dir) / "hypr"
+    if hypr_dir.is_dir():
+        sockets = sorted(
+            hypr_dir.glob("*/.socket.sock"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if sockets:
+            return sockets[0]
+    return None
+
+
+def _hypr_ipc(command: str, timeout: float = 2.0) -> str:
+    """Send a command directly over Hyprland's .socket.sock, falling back to hyprctl."""
+    sock_path = _hypr_socket_path()
+    if sock_path is not None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(sock_path))
+            sock.sendall(command.encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks).decode("utf-8", errors="replace")
+
+    if command.startswith("j/"):
+        return str(_run_cmd(["hyprctl", command[2:], "-j"]).stdout)
+    if command.startswith("dispatch "):
+        return str(_run_cmd(["hyprctl", "dispatch", command[len("dispatch "):]]).stdout)
+    return str(_run_cmd(["hyprctl", *command.split()]).stdout)
+
+
+def _hypr_dispatch(lua_expr: str) -> str:
+    """Execute a Hyprland Lua dispatcher expression via IPC and verify 'ok'."""
+    resp = _hypr_ipc(f"dispatch {lua_expr}").strip()
+    if resp and resp != "ok":
+        raise RuntimeError(f"Hyprland dispatch '{lua_expr}' failed: {resp}")
+    return resp
+
+
+def _wayland_socket_path() -> Path:
+    """Locate the active Wayland display Unix domain socket."""
+    env = _desktop_env()
+    display = (env.get("WAYLAND_DISPLAY") or "").strip()
+    if not display:
+        raise RuntimeError("WAYLAND_DISPLAY is not set")
+    display_path = Path(display)
+    if display_path.is_absolute():
+        sock_path = display_path
+    else:
+        runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        sock_path = Path(runtime_dir) / display
+    if not sock_path.exists():
+        raise RuntimeError(f"Wayland socket not found: {sock_path}")
+    return sock_path
+
+
+def _wl_pack_string(value: str) -> bytes:
+    """Pack a Wayland wire string (uint32 len including NUL + UTF-8 + NUL + 4-byte padding)."""
+    encoded = value.encode("utf-8") + b"\x00"
+    pad = (4 - (len(encoded) % 4)) % 4
+    return struct.pack("<I", len(encoded)) + encoded + (b"\x00" * pad)
+
+
+def _wl_unpack_string(payload: bytes, offset: int = 0) -> tuple[str, int]:
+    """Unpack a Wayland wire string and return (decoded_text, next_aligned_offset)."""
+    (slen,) = struct.unpack_from("<I", payload, offset)
+    start = offset + 4
+    end = start + max(0, slen - 1) if slen > 0 else start
+    text = payload[start:end].decode("utf-8", errors="replace")
+    padded = ((slen + 3) // 4) * 4
+    return text, start + padded
+
+
+class _WaylandWireClient:
+    """Minimal synchronous Wayland wire client for read-only protocol queries."""
+
+    def __init__(self, socket_path: Path, timeout: float = 5.0) -> None:
+        self._socket_path = socket_path
+        self._timeout = timeout
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+        self._next_id = 2  # object 1 is wl_display
+
+    def __enter__(self) -> _WaylandWireClient:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self._timeout)
+        sock.connect(str(self._socket_path))
+        self._sock = sock
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._sock is not None:
+            with contextlib.suppress(OSError):
+                self._sock.close()
+            self._sock = None
+
+    def alloc_id(self) -> int:
+        """Allocate the next strictly sequential Wayland client object ID."""
+        obj_id = self._next_id
+        self._next_id += 1
+        return obj_id
+
+    def send(self, obj_id: int, opcode: int, payload: bytes = b"") -> None:
+        """Send a single Wayland wire request."""
+        if self._sock is None:
+            raise RuntimeError("Wayland socket is not connected")
+        msg_size = 8 + len(payload)
+        header = struct.pack("<II", obj_id, (msg_size << 16) | opcode)
+        self._sock.sendall(header + payload)
+
+    def sync(self, handler: Callable[[int, int, bytes], None]) -> None:
+        """Send wl_display.sync and dispatch incoming events until callback.done."""
+        if self._sock is None:
+            raise RuntimeError("Wayland socket is not connected")
+        cb_id = self.alloc_id()
+        self.send(1, 0, struct.pack("<I", cb_id))
+
+        while True:
+            while len(self._buf) >= 8:
+                obj_id, size_op = struct.unpack_from("<II", self._buf, 0)
+                size = size_op >> 16
+                op = size_op & 0xFFFF
+                if size < 8:
+                    raise RuntimeError(f"Malformed Wayland message header: size={size}")
+                if len(self._buf) < size:
+                    break
+                payload = bytes(self._buf[8:size])
+                del self._buf[:size]
+                if obj_id == 1 and op == 0:
+                    err_obj, code = struct.unpack_from("<II", payload, 0)
+                    msg, _ = _wl_unpack_string(payload, 8)
+                    raise RuntimeError(
+                        f"Wayland protocol error on object {err_obj} (code {code}): {msg}"
+                    )
+                if obj_id == 1 and op == 1:
+                    continue  # wl_display.delete_id
+                if obj_id == cb_id and op == 0:
+                    return
+                handler(obj_id, op, payload)
+
+            chunk = self._sock.recv(8192)
+            if not chunk:
+                raise RuntimeError("Wayland socket closed unexpectedly during sync")
+            self._buf.extend(chunk)
+
+
+def list_foreign_toplevels() -> list[dict[str, Any]]:
+    """Query foreign toplevel identifiers and Hyprland window addresses over Wayland."""
+    with _WaylandWireClient(_wayland_socket_path()) as wl:
+        reg_id = wl.alloc_id()
+        wl.send(1, 1, struct.pack("<I", reg_id))  # wl_display.get_registry
+        globals_map: dict[str, tuple[int, int]] = {}
+
+        def _on_global(obj_id: int, op: int, payload: bytes) -> None:
+            if obj_id == reg_id and op == 0:
+                (global_name,) = struct.unpack_from("<I", payload, 0)
+                iface, next_off = _wl_unpack_string(payload, 4)
+                (ver,) = struct.unpack_from("<I", payload, next_off)
+                globals_map[iface] = (global_name, ver)
+
+        wl.sync(_on_global)
+
+        if "ext_foreign_toplevel_list_v1" not in globals_map:
+            raise RuntimeError("Compositor does not advertise ext_foreign_toplevel_list_v1")
+
+        ft_name, ft_ver = globals_map["ext_foreign_toplevel_list_v1"]
+        ft_id = wl.alloc_id()
+        wl.send(
+            reg_id,
+            0,
+            struct.pack("<I", ft_name)
+            + _wl_pack_string("ext_foreign_toplevel_list_v1")
+            + struct.pack("<II", min(ft_ver, 1), ft_id),
+        )
+
+        tm_id: int | None = None
+        if "hyprland_toplevel_mapping_manager_v1" in globals_map:
+            tm_name, tm_ver = globals_map["hyprland_toplevel_mapping_manager_v1"]
+            tm_id = wl.alloc_id()
+            wl.send(
+                reg_id,
+                0,
+                struct.pack("<I", tm_name)
+                + _wl_pack_string("hyprland_toplevel_mapping_manager_v1")
+                + struct.pack("<II", min(tm_ver, 1), tm_id),
+            )
+
+        toplevels: dict[int, dict[str, Any]] = {}
+
+        def _on_toplevel(obj_id: int, op: int, payload: bytes) -> None:
+            if obj_id == ft_id and op == 0:
+                (tid,) = struct.unpack_from("<I", payload, 0)
+                toplevels[tid] = {"identifier": "", "app_id": "", "title": "", "address": None}
+            elif obj_id in toplevels:
+                if op == 2:
+                    text, _ = _wl_unpack_string(payload, 0)
+                    toplevels[obj_id]["title"] = text
+                elif op == 3:
+                    text, _ = _wl_unpack_string(payload, 0)
+                    toplevels[obj_id]["app_id"] = text
+                elif op == 4:
+                    text, _ = _wl_unpack_string(payload, 0)
+                    toplevels[obj_id]["identifier"] = text
+
+        wl.sync(_on_toplevel)
+
+        if tm_id is not None and toplevels:
+            handles: dict[int, int] = {}
+            for tid in toplevels:
+                hid = wl.alloc_id()
+                handles[hid] = tid
+                wl.send(tm_id, 0, struct.pack("<II", hid, tid))  # get_window_for_toplevel
+
+            def _on_mapping(obj_id: int, op: int, payload: bytes) -> None:
+                if obj_id in handles and op == 0:
+                    tid = handles[obj_id]
+                    high, low = struct.unpack_from("<II", payload, 0)
+                    toplevels[tid]["address"] = f"0x{(high << 32) | low:x}"
+
+            wl.sync(_on_mapping)
+
+        return [info for info in toplevels.values() if info.get("identifier")]
+
+
+def _sanitize_state_text(value: Any, max_len: int = 120) -> str:
+    """Strip control characters, collapse whitespace, and neutralize markup before writing state."""
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    clean = clean.replace("<", "\u2039").replace(">", "\u203a")
+    if max_len > 0 and len(clean) > max_len:
+        return clean[: max_len - 1] + "\u2026"
+    return clean
+
+
+def _notify_shell() -> None:
+    """Best-effort non-blocking refresh of the Omarchy Quattro bar widget."""
+    try:
+        subprocess.Popen(
+            ["omarchy-shell", "-q", PLUGIN_ID, "refresh"],
+            env=_desktop_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def _update_state(
+    status: str,
+    action: str,
+    detail: str = "",
+    monitor: str = "",
+) -> None:
+    """Atomically write state JSON for the Omarchy bar widget and notify shell."""
+    effective_status = "halted" if is_stopped() else status
+    payload = {
+        "status": effective_status,
+        "action": action,
+        "detail": _sanitize_state_text(detail, 120),
+        "monitor": _sanitize_state_text(monitor, 32),
+        "updated_at": int(time.time()),
+    }
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if STATE_FILE.parent == RUNTIME_DIR:
+            with contextlib.suppress(OSError):
+                os.chmod(STATE_FILE.parent, 0o700)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{STATE_FILE.name}.",
+            dir=str(STATE_FILE.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+                handle.write("\n")
+            os.replace(tmp_name, STATE_FILE)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+    except OSError as exc:
+        print(f"Warning: failed to write {STATE_FILE}: {exc}", file=sys.stderr)
+    _notify_shell()
+
+
+@contextlib.contextmanager
+def _active_action(action: str, detail: str, monitor: str = "") -> Iterator[None]:
+    """Track an active input action and restore armed/halted state on exit."""
+    _update_state("active", action, detail, monitor=monitor)
+    try:
+        yield
+    finally:
+        if is_stopped():
+            _update_state("halted", "halted", "Stopped via kill-switch", monitor=monitor)
+        else:
+            _update_state("armed", "idle", f"Last: {detail}" if detail else "Ready", monitor=monitor)
+
+
+def get_monitors() -> list[dict[str, Any]]:
+    """Query Hyprland monitors and compute logical dimensions accounting for scale/rotation."""
+    raw_monitors = json.loads(_hypr_ipc("j/monitors"))
+    if not isinstance(raw_monitors, list) or not raw_monitors:
+        raise RuntimeError("hyprctl monitors -j returned no monitors")
+
+    monitors: list[dict[str, Any]] = []
+    for raw in raw_monitors:
+        phys_w = int(raw.get("width", 0))
+        phys_h = int(raw.get("height", 0))
+        scale = float(raw.get("scale", 1.0) or 1.0)
+        transform = int(raw.get("transform", 0) or 0)
+        rotated = transform in (1, 3, 5, 7)
+        oriented_w = phys_h if rotated else phys_w
+        oriented_h = phys_w if rotated else phys_h
+        logical_w = round(oriented_w / scale) if scale > 0 else oriented_w
+        logical_h = round(oriented_h / scale) if scale > 0 else oriented_h
+
+        ws = raw.get("activeWorkspace") or {}
+        monitors.append(
+            {
+                "name": str(raw.get("name", "")),
+                "id": raw.get("id"),
+                "x": int(raw.get("x", 0)),
+                "y": int(raw.get("y", 0)),
+                "physical_width": phys_w,
+                "physical_height": phys_h,
+                "logical_width": logical_w,
+                "logical_height": logical_h,
+                "scale": scale,
+                "transform": transform,
+                "focused": bool(raw.get("focused", False)),
+                "active_workspace": ws.get("name") if isinstance(ws, dict) else ws,
+            }
+        )
+    return monitors
+
+
+def resolve_capture_target(
+    monitors: list[dict[str, Any]],
+    monitor: str | None = None,
+    region: list[int] | None = None,
+) -> dict[str, Any]:
+    """Resolve grim command and logical coordinate box for region, focused, named, or all monitors."""
+    if region is not None:
+        if not isinstance(region, (list, tuple)) or len(region) != 4:
+            raise ValueError("region must be a 4-element list [x, y, width, height]")
+        rx, ry, rw, rh = (int(v) for v in region)
+        if rw <= 0 or rh <= 0:
+            raise ValueError("region width and height must be positive integers")
+        return {
+            "grim_args": ["grim", "-g", f"{rx},{ry} {rw}x{rh}", "-"],
+            "monitor": monitor or "region",
+            "region": [rx, ry, rw, rh],
+            "origin_x": rx,
+            "origin_y": ry,
+            "logical_width": rw,
+            "logical_height": rh,
+        }
+
+    if not monitors:
+        raise ValueError("No monitors available")
+
+    if monitor == "all":
+        min_x = min(m["x"] for m in monitors)
+        min_y = min(m["y"] for m in monitors)
+        max_x = max(m["x"] + m["logical_width"] for m in monitors)
+        max_y = max(m["y"] + m["logical_height"] for m in monitors)
+        return {
+            "grim_args": ["grim", "-"],
+            "monitor": "all",
+            "region": None,
+            "origin_x": min_x,
+            "origin_y": min_y,
+            "logical_width": max_x - min_x,
+            "logical_height": max_y - min_y,
+        }
+
+    target: dict[str, Any] | None = None
+    if monitor is None:
+        target = next((m for m in monitors if m.get("focused")), monitors[0])
+    else:
+        target = next((m for m in monitors if m["name"] == monitor), None)
+        if target is None:
+            available = ", ".join(m["name"] for m in monitors)
+            raise ValueError(f"Unknown monitor '{monitor}'. Available monitors: {available}")
+
+    return {
+        "grim_args": ["grim", "-o", target["name"], "-"],
+        "monitor": target["name"],
+        "region": None,
+        "origin_x": target["x"],
+        "origin_y": target["y"],
+        "logical_width": target["logical_width"],
+        "logical_height": target["logical_height"],
+    }
+
+
+def monitor_at_point(monitors: list[dict[str, Any]], x: int, y: int) -> str | None:
+    """Return the name of the monitor whose logical bounds contain (x, y)."""
+    for m in monitors:
+        x0, y0 = m["x"], m["y"]
+        x1, y1 = x0 + m["logical_width"], y0 + m["logical_height"]
+        if x0 <= x < x1 and y0 <= y < y1:
+            return str(m["name"])
+    return None
+
+
+def _try_monitor_at_point(x: int, y: int) -> str:
+    """Best-effort monitor lookup that never fails an input action."""
+    try:
+        return monitor_at_point(get_monitors(), x, y) or ""
+    except Exception:
+        return ""
+
+
+def _read_cursor_pos() -> tuple[int, int]:
+    """Read current global cursor coordinates via Hyprland IPC."""
+    raw = _hypr_ipc("j/cursorpos").strip()
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and "x" in data and "y" in data:
+            return int(round(float(data["x"]))), int(round(float(data["y"])))
+    except json.JSONDecodeError:
+        pass
+
+    parts = raw.replace(",", " ").split()
+    if len(parts) >= 2:
+        return int(round(float(parts[0]))), int(round(float(parts[1])))
+    raise RuntimeError(f"Unable to parse Hyprland cursorpos output: {raw!r}")
+
+
+def _try_get_active_window() -> dict[str, Any]:
+    """Best-effort query of Hyprland's active window metadata."""
+    try:
+        raw = json.loads(_hypr_ipc("j/activewindow") or "{}")
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_terminal_window(active_window: dict[str, Any] | None) -> bool:
+    """Return True if the active Hyprland window is tagged or classed as a terminal."""
+    win = active_window or {}
+    for tag in win.get("tags") or []:
+        if str(tag).rstrip("*") == "terminal":
+            return True
+    win_classes = " ".join(
+        str(win.get(key) or "").lower() for key in ("class", "initialClass")
+    )
+    return any(kw in win_classes for kw in _TERMINAL_CLASS_KEYWORDS)
+
+
+def should_apply_click_offset(
+    x: int,
+    y: int,
+    click_offset: bool | None,
+    target_size: int | None,
+    active_window: dict[str, Any] | None,
+) -> tuple[bool, str]:
+    """Decide whether to apply the 2-5px random click offset.
+
+    - click_offset=True forces the offset on.
+    - click_offset=False forces exact target coordinates.
+    - click_offset=None (auto) enables the offset only inside a browser window
+      when target_size >= SAFE_OFFSET_THRESHOLD_PX.
+    """
+    if click_offset is True:
+        return True, "explicitly_enabled"
+    if click_offset is False:
+        return False, "explicitly_disabled"
+
+    win = active_window or {}
+    win_classes = " ".join(
+        str(win.get(key) or "").lower() for key in ("class", "initialClass")
+    )
+    if not any(kw in win_classes for kw in _BROWSER_CLASS_KEYWORDS):
+        return False, "non_browser_window"
+
+    at = win.get("at")
+    size = win.get("size")
+    if (
+        isinstance(at, (list, tuple))
+        and len(at) == 2
+        and isinstance(size, (list, tuple))
+        and len(size) == 2
+    ):
+        wx, wy = int(at[0]), int(at[1])
+        ww, wh = int(size[0]), int(size[1])
+        if ww > 0 and wh > 0 and not (wx <= x < wx + ww and wy <= y < wy + wh):
+            return False, "outside_browser_window"
+
+    if target_size is None:
+        return False, "target_size_unspecified"
+    if target_size < SAFE_OFFSET_THRESHOLD_PX:
+        return False, f"target_below_threshold_{SAFE_OFFSET_THRESHOLD_PX}px"
+
+    return True, "browser_safe_target"
+
+
+def pick_click_offset(x: int, y: int) -> tuple[int, int]:
+    """Offset click target by 2 to 5 pixels in a random direction."""
+    candidates = [
+        (dx, dy)
+        for dx in range(-5, 6)
+        for dy in range(-5, 6)
+        if 2.0 <= math.hypot(dx, dy) <= 5.0
+    ]
+    dx, dy = random.choice(candidates)
+    return x + dx, y + dy
+
+
+def resolve_cadence(cadence: str | None, fast: bool = False) -> str:
+    """Resolve input cadence mode ('human', 'fast', or 'minimal')."""
+    if cadence is not None:
+        norm = cadence.strip().lower()
+        if norm == "instant":
+            norm = "minimal"
+        if norm not in ("human", "fast", "minimal"):
+            raise ValueError("cadence must be 'human', 'fast', or 'minimal' ('instant')")
+        return norm
+    return "fast" if fast else "human"
+
+
+def generate_bezier_path(
+    start: tuple[int, int],
+    end: tuple[int, int],
+    fast: bool = False,
+    cadence: str | None = None,
+) -> list[tuple[int, int, float]]:
+    """Generate a cubic Bézier cursor path ('human', 'fast', or 'minimal' 2-step)."""
+    mode = resolve_cadence(cadence, fast)
+    x0, y0 = start
+    x3, y3 = end
+    dx = x3 - x0
+    dy = y3 - y0
+    dist = math.hypot(dx, dy)
+
+    if mode == "minimal":
+        if dist < 1.0:
+            return [(x3, y3, 0.005)]
+        return [
+            (round((x0 + x3) / 2), round((y0 + y3) / 2), 0.005),
+            (x3, y3, 0.005),
+        ]
+
+    if dist < 1.0:
+        return [(x3, y3, random.uniform(0.008, 0.015) if mode == "fast" else random.uniform(0.015, 0.030))]
+
+    ux = dx / dist
+    uy = dy / dist
+    px = -uy
+    py = ux
+
+    arc_mag = max(4.0, min(dist * (0.15 if mode == "fast" else 0.25), 110.0 if mode == "fast" else 160.0))
+    sign1 = random.choice((-1.0, 1.0))
+    sign2 = sign1 if random.random() < 0.7 else -sign1
+
+    t1 = random.uniform(0.25, 0.40)
+    t2 = random.uniform(0.60, 0.75)
+    off1 = sign1 * random.uniform(0.35, 1.0) * arc_mag
+    off2 = sign2 * random.uniform(0.20, 0.85) * arc_mag
+
+    x1 = x0 + dx * t1 + px * off1
+    y1 = y0 + dy * t1 + py * off1
+    x2 = x0 + dx * t2 + px * off2
+    y2 = y0 + dy * t2 + py * off2
+
+    if mode == "fast":
+        steps = max(5, min(9, int(dist / 120) + random.randint(4, 6)))
+        total_duration = max(0.035, min(0.09, 0.035 + (dist / 16000.0) * random.uniform(0.85, 1.15)))
+    else:
+        steps = max(12, min(36, int(dist / 30) + random.randint(6, 12)))
+        total_duration = max(0.10, min(0.42, 0.10 + (dist / 3200.0) * random.uniform(0.85, 1.15)))
+    base_dt = total_duration / steps
+
+    path: list[tuple[int, int, float]] = []
+    for i in range(1, steps + 1):
+        s = i / steps
+        u = 0.5 - 0.5 * math.cos(math.pi * s)
+        omt = 1.0 - u
+        bx = (
+            (omt**3) * x0
+            + 3 * (omt**2) * u * x1
+            + 3 * omt * (u**2) * x2
+            + (u**3) * x3
+        )
+        by = (
+            (omt**3) * y0
+            + 3 * (omt**2) * u * y1
+            + 3 * omt * (u**2) * y2
+            + (u**3) * y3
+        )
+
+        if i < steps:
+            envelope = math.sin(math.pi * s)
+            jx = random.uniform(-1.2, 1.2) * envelope
+            jy = random.uniform(-1.2, 1.2) * envelope
+            ix = int(round(bx + jx))
+            iy = int(round(by + jy))
+        else:
+            ix, iy = x3, y3
+
+        speed_factor = 1.25 - 0.5 * math.sin(math.pi * s)
+        dt = base_dt * speed_factor * random.uniform(0.85, 1.15)
+        path.append((ix, iy, dt))
+
+    return path
+
+
+def plan_scroll_chunks(amount: int) -> list[int]:
+    """Split a positive scroll amount into uneven, human-like increments."""
+    if amount <= 0:
+        raise ValueError("amount must be a positive integer")
+    if amount <= 2:
+        return [amount]
+
+    chunks: list[int] = []
+    remaining = amount
+    while remaining > 0:
+        if remaining == 1:
+            step = 1
+        elif remaining == 2:
+            step = 2 if chunks else 1
+        elif remaining >= 6 and random.random() < 0.25:
+            step = 3
+        elif random.random() < 0.55:
+            step = 1
+        else:
+            step = 2
+        step = min(step, remaining)
+        chunks.append(step)
+        remaining -= step
+    return chunks
+
+
+def normalize_modifiers(modifiers: str) -> str:
+    """Normalize modifier combos like 'CTRL+SHIFT' or 'Super, Alt'."""
+    tokens = [
+        tok.strip().upper()
+        for tok in modifiers.replace("+", " ").replace(",", " ").split()
+        if tok.strip()
+    ]
+    return " ".join(tokens)
+
+
+def resolve_evdev_key(key: str) -> int | None:
+    """Resolve a key name or symbol to a Linux evdev keycode, or None if unknown."""
+    raw = key.strip()
+    if not raw:
+        return None
+    lowered = raw.lower()
+    if lowered.startswith("key_"):
+        lowered = lowered[4:]
+    if lowered in _KEY_CODES:
+        return _KEY_CODES[lowered]
+    uppered = raw.upper()
+    if uppered in _MOD_CODES:
+        return _MOD_CODES[uppered]
+    return None
+
+
+def resolve_evdev_modifiers(modifiers: str) -> list[int] | None:
+    """Resolve a modifier string to evdev keycodes, or None if any modifier is unknown."""
+    norm = normalize_modifiers(modifiers)
+    if not norm:
+        return []
+    codes: list[int] = []
+    for tok in norm.split():
+        code = _MOD_CODES.get(tok)
+        if code is None:
+            return None
+        codes.append(code)
+    return codes
+
+
+def build_ydotool_key_args(key_code: int, mod_codes: list[int]) -> list[str]:
+    """Build `ydotool key` arguments pressing modifiers, tapping key, and releasing."""
+    args = ["ydotool", "key"]
+    args.extend(f"{m}:1" for m in mod_codes)
+    args.append(f"{key_code}:1")
+    args.append(f"{key_code}:0")
+    args.extend(f"{m}:0" for m in reversed(mod_codes))
+    return args
+
+
+def _lua_str(value: str) -> str:
+    """Escape and double-quote a Python string as a Lua string literal."""
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f'"{escaped}"'
+
+
+def draw_coordinate_grid(
+    img: Image.Image,
+    origin_x: int,
+    origin_y: int,
+    logical_width: float,
+    logical_height: float,
+    grid_step: int = 100,
+) -> Image.Image:
+    """Draw a subtle labeled global-coordinate grid onto an image."""
+    step = max(25, int(grid_step))
+    w, h = img.size
+    if w <= 0 or h <= 0 or logical_width <= 0 or logical_height <= 0:
+        return img.copy()
+
+    scale_x = logical_width / w
+    scale_y = logical_height / h
+
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default(size=11)
+
+    line_color = (255, 80, 80, 95)
+    pill_color = (0, 0, 0, 180)
+    text_color = (255, 240, 120, 245)
+
+    first_gx = math.ceil(origin_x / step) * step
+    last_gx = int(origin_x + logical_width)
+    for gx in range(first_gx, last_gx + 1, step):
+        ix = round((gx - origin_x) / scale_x)
+        if 0 <= ix < w:
+            draw.line([(ix, 0), (ix, h - 1)], fill=line_color, width=1)
+            label = str(gx)
+            tb = draw.textbbox((0, 0), label, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            lx = min(max(2, ix + 2), max(2, w - tw - 6))
+            draw.rectangle([lx - 1, 2, lx + tw + 3, 2 + th + 3], fill=pill_color)
+            draw.text((lx + 1, 3), label, fill=text_color, font=font)
+
+    first_gy = math.ceil(origin_y / step) * step
+    last_gy = int(origin_y + logical_height)
+    for gy in range(first_gy, last_gy + 1, step):
+        iy = round((gy - origin_y) / scale_y)
+        if 0 <= iy < h:
+            draw.line([(0, iy), (w - 1, iy)], fill=line_color, width=1)
+            if iy < 18:
+                continue
+            label = str(gy)
+            tb = draw.textbbox((0, 0), label, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            ly = min(max(18, iy + 2), max(18, h - th - 5))
+            draw.rectangle([2, ly - 1, 2 + tw + 4, ly + th + 3], fill=pill_color)
+            draw.text((4, ly), label, fill=text_color, font=font)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def parse_tesseract_tsv(
+    tsv_text: str,
+    query: str,
+    origin_x: int,
+    origin_y: int,
+    scale_x: float,
+    scale_y: float,
+    case_sensitive: bool = False,
+    match_mode: str = "contains",
+    min_confidence: float = 30.0,
+) -> list[dict[str, Any]]:
+    """Parse tesseract TSV output and return matching global coordinates."""
+    clean_query = " ".join(query.strip().split())
+    if not clean_query:
+        raise ValueError("query must not be empty")
+    mode = match_mode.strip().lower()
+    if mode not in ("contains", "exact"):
+        raise ValueError("match_mode must be 'contains' or 'exact'")
+
+    lines_raw = [ln for ln in tsv_text.splitlines() if ln.strip()]
+    if len(lines_raw) < 2:
+        return []
+
+    header = lines_raw[0].split("\t")
+    col_idx = {name: i for i, name in enumerate(header)}
+    required = (
+        "level", "page_num", "block_num", "par_num", "line_num",
+        "word_num", "left", "top", "width", "height", "conf", "text",
+    )
+    if not all(k in col_idx for k in required):
+        return []
+
+    grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for row in lines_raw[1:]:
+        cols = row.split("\t")
+        if len(cols) < len(header):
+            continue
+        if cols[col_idx["level"]] != "5":
+            continue
+        word_text = cols[col_idx["text"]].strip()
+        if not word_text:
+            continue
+        try:
+            conf = float(cols[col_idx["conf"]])
+            left = int(cols[col_idx["left"]])
+            top = int(cols[col_idx["top"]])
+            width = int(cols[col_idx["width"]])
+            height = int(cols[col_idx["height"]])
+            word_num = int(cols[col_idx["word_num"]])
+        except ValueError:
+            continue
+        if conf < min_confidence or width <= 0 or height <= 0:
+            continue
+
+        line_key = (
+            cols[col_idx["page_num"]],
+            cols[col_idx["block_num"]],
+            cols[col_idx["par_num"]],
+            cols[col_idx["line_num"]],
+        )
+        grouped.setdefault(line_key, []).append(
+            {
+                "word_num": word_num,
+                "text": word_text,
+                "left": left,
+                "top": top,
+                "right": left + width,
+                "bottom": top + height,
+                "conf": conf,
+            }
+        )
+
+    q_cmp = clean_query if case_sensitive else clean_query.lower()
+    q_tokens = clean_query.split()
+    n_tok = len(q_tokens)
+    matches: list[dict[str, Any]] = []
+
+    for words in grouped.values():
+        words.sort(key=lambda w: w["word_num"])
+        if len(words) < n_tok:
+            continue
+        for idx in range(len(words) - n_tok + 1):
+            window = words[idx : idx + n_tok]
+            phrase = " ".join(w["text"] for w in window)
+            p_cmp = phrase if case_sensitive else phrase.lower()
+            matched = (p_cmp == q_cmp) if mode == "exact" else (q_cmp in p_cmp)
+            if not matched:
+                continue
+
+            raw_l = min(w["left"] for w in window)
+            raw_t = min(w["top"] for w in window)
+            raw_r = max(w["right"] for w in window)
+            raw_b = max(w["bottom"] for w in window)
+            avg_conf = sum(w["conf"] for w in window) / len(window)
+
+            gx = round(origin_x + raw_l * scale_x)
+            gy = round(origin_y + raw_t * scale_y)
+            gw = max(1, round((raw_r - raw_l) * scale_x))
+            gh = max(1, round((raw_b - raw_t) * scale_y))
+            matches.append(
+                {
+                    "text": phrase,
+                    "x": round(gx + gw / 2),
+                    "y": round(gy + gh / 2),
+                    "bbox": [gx, gy, gw, gh],
+                    "target_size": min(gw, gh),
+                    "confidence": round(avg_conf, 1),
+                }
+            )
+
+    matches.sort(key=lambda m: (m["y"], m["x"]))
+    return matches
+
+
+def _match_window_selector(
+    windows: list[dict[str, Any]],
+    window: str,
+    workspace: str | None = None,
+) -> dict[str, Any]:
+    """Match a window selector (address, class, or title) within optional workspace filter."""
+    clean = window.strip()
+    if not clean:
+        raise ValueError("window must not be empty")
+
+    pool = windows
+    if workspace is not None:
+        pool = [w for w in pool if str(w.get("workspace") or "") == workspace]
+        if not pool:
+            raise ValueError(f"No windows found on workspace {workspace!r} matching {window!r}")
+
+    norm_addr = clean.removeprefix("address:").lower()
+    for w in pool:
+        if w["address"].removeprefix("address:").lower() == norm_addr:
+            return w
+
+    lowered = clean.lower()
+    for field in ("class", "initialClass", "title", "initialTitle"):
+        for w in pool:
+            if str(w.get(field) or "").lower() == lowered:
+                return w
+
+    for w in pool:
+        if any(
+            lowered in str(w.get(field) or "").lower()
+            for field in ("class", "initialClass", "title", "initialTitle")
+        ):
+            return w
+
+    available = ", ".join(
+        f"{w['address']}:{w['class']}:{w['title'][:25]!r}" for w in pool[:8]
+    )
+    raise ValueError(f"No window matching {window!r}. Available windows: {available or 'none'}")
+
+
+def _match_toplevel_identifier(
+    win: dict[str, Any],
+    toplevels: list[dict[str, Any]],
+) -> str | None:
+    """Resolve a Hyprland window record to an ext_foreign_toplevel_list identifier."""
+    norm_addr = str(win.get("address") or "").removeprefix("address:").lower()
+    if norm_addr:
+        for tl in toplevels:
+            tl_addr = str(tl.get("address") or "").removeprefix("address:").lower()
+            if tl_addr and tl_addr == norm_addr and tl.get("identifier"):
+                return str(tl["identifier"])
+
+    classes = {
+        str(win.get("class") or "").lower(),
+        str(win.get("initialClass") or "").lower(),
+    } - {""}
+    title = str(win.get("title") or "")
+    for tl in toplevels:
+        if (
+            tl.get("identifier")
+            and str(tl.get("app_id") or "").lower() in classes
+            and str(tl.get("title") or "") == title
+        ):
+            return str(tl["identifier"])
+
+    if title:
+        title_matches = [
+            str(tl["identifier"])
+            for tl in toplevels
+            if tl.get("identifier") and str(tl.get("title") or "") == title
+        ]
+        if len(title_matches) == 1:
+            return title_matches[0]
+    return None
+
+
+def _crop_image_to_global_region(
+    img: Image.Image,
+    origin_x: int,
+    origin_y: int,
+    logical_width: float,
+    logical_height: float,
+    region: list[int],
+) -> tuple[Image.Image, int, int, int, int]:
+    """Crop an image representing global logical bounds to an intersecting region."""
+    if not isinstance(region, (list, tuple)) or len(region) != 4:
+        raise ValueError("region must be a 4-element list [x, y, width, height]")
+    rx, ry, rw, rh = (int(v) for v in region)
+    if rw <= 0 or rh <= 0:
+        raise ValueError("region width and height must be positive integers")
+
+    ix0 = max(origin_x, rx)
+    iy0 = max(origin_y, ry)
+    ix1 = min(origin_x + logical_width, rx + rw)
+    iy1 = min(origin_y + logical_height, ry + rh)
+    if ix1 <= ix0 or iy1 <= iy0:
+        raise ValueError(
+            f"region {region} does not overlap captured bounds "
+            f"[{origin_x}, {origin_y}, {logical_width}, {logical_height}]"
+        )
+
+    raw_w, raw_h = img.size
+    px_per_logical_x = raw_w / logical_width
+    px_per_logical_y = raw_h / logical_height
+    left = max(0, min(raw_w - 1, round((ix0 - origin_x) * px_per_logical_x)))
+    top = max(0, min(raw_h - 1, round((iy0 - origin_y) * px_per_logical_y)))
+    right = max(left + 1, min(raw_w, round((ix1 - origin_x) * px_per_logical_x)))
+    bottom = max(top + 1, min(raw_h, round((iy1 - origin_y) * px_per_logical_y)))
+
+    cropped = img.crop((left, top, right, bottom))
+    return cropped, int(round(ix0)), int(round(iy0)), int(round(ix1 - ix0)), int(round(iy1 - iy0))
+
+
+def _capture_toplevel_image(ident: str) -> tuple[Image.Image, bytes]:
+    """Capture a single foreign toplevel via `grim -T <ident> -`."""
+    proc = _run_cmd(["grim", "-T", ident, "-"], binary=True)
+    raw_png: bytes = proc.stdout
+    if not raw_png:
+        raise RuntimeError(f"grim -T {ident!r} returned empty output")
+    with Image.open(io.BytesIO(raw_png)) as im:
+        return im.copy(), raw_png
+
+
+def _capture_raw_image(
+    monitors: list[dict[str, Any]],
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    window: str | None = None,
+    workspace: str | None = None,
+) -> tuple[Image.Image, bytes | None, dict[str, Any]]:
+    """Capture raw PIL image + metadata for monitor/region, window, or (in)active workspace."""
+    clean_window = window.strip() if window is not None else None
+    if window is not None and not clean_window:
+        raise ValueError("window must not be empty")
+
+    clean_workspace = str(workspace).strip() if workspace is not None else None
+    if workspace is not None and not clean_workspace:
+        raise ValueError("workspace must not be empty")
+
+    if monitor is not None and (clean_window is not None or clean_workspace is not None):
+        raise ValueError("monitor cannot be combined with window or workspace.")
+
+    if region is not None:
+        if not isinstance(region, (list, tuple)) or len(region) != 4:
+            raise ValueError("region must be a 4-element list [x, y, width, height]")
+        if int(region[2]) <= 0 or int(region[3]) <= 0:
+            raise ValueError("region width and height must be positive integers")
+
+    # Mode 1: standard monitor / all / global region capture
+    if clean_window is None and clean_workspace is None:
+        target = resolve_capture_target(monitors, monitor, region)
+        proc = _run_cmd(target["grim_args"], binary=True)
+        raw_png: bytes = proc.stdout
+        with Image.open(io.BytesIO(raw_png)) as img:
+            pil_img = img.copy()
+        target["capture_mode"] = "region" if region is not None else "monitor"
+        return pil_img, raw_png, target
+
+    # Mode 2: specific window capture via grim -T (works on inactive workspaces too)
+    if clean_window is not None:
+        windows = _list_normalized_windows()
+        win = _match_window_selector(windows, clean_window, workspace=clean_workspace)
+        toplevels = list_foreign_toplevels()
+        ident = _match_toplevel_identifier(win, toplevels)
+        if not ident:
+            raise RuntimeError(
+                f"Could not resolve foreign-toplevel capture handle for window {win['address']} "
+                f"({win['class']!r} / {win['title']!r}). If it was spawned silently on an "
+                f"unvisited workspace, visit that workspace once first."
+            )
+
+        pil_img, raw_png = _capture_toplevel_image(ident)
+        raw_or_none: bytes | None = raw_png
+        at = win.get("at")
+        size = win.get("size")
+        origin_x = int(at[0]) if isinstance(at, (list, tuple)) and len(at) == 2 else 0
+        origin_y = int(at[1]) if isinstance(at, (list, tuple)) and len(at) == 2 else 0
+        logical_width = (
+            int(size[0])
+            if isinstance(size, (list, tuple)) and len(size) == 2 and int(size[0]) > 0
+            else pil_img.width
+        )
+        logical_height = (
+            int(size[1])
+            if isinstance(size, (list, tuple)) and len(size) == 2 and int(size[1]) > 0
+            else pil_img.height
+        )
+        ws_mon = next((m for m in monitors if m.get("id") == win.get("monitor")), None)
+        workspace_active = bool(
+            ws_mon is not None
+            and str(ws_mon.get("active_workspace") or "") == str(win.get("workspace") or "")
+        )
+        effective_region: list[int] | None = None
+        if region is not None:
+            pil_img, origin_x, origin_y, logical_width, logical_height = (
+                _crop_image_to_global_region(
+                    pil_img, origin_x, origin_y, logical_width, logical_height, region
+                )
+            )
+            effective_region = [origin_x, origin_y, logical_width, logical_height]
+            raw_or_none = None
+
+        return (
+            pil_img,
+            raw_or_none,
+            {
+                "capture_mode": "window",
+                "monitor": ws_mon["name"] if ws_mon else None,
+                "region": effective_region,
+                "origin_x": origin_x,
+                "origin_y": origin_y,
+                "logical_width": logical_width,
+                "logical_height": logical_height,
+                "workspace": win.get("workspace"),
+                "workspace_active": workspace_active,
+                "window": win,
+                "toplevel_identifier": ident,
+            },
+        )
+
+    # Mode 3: workspace capture (active fast-path or inactive grim -T capture)
+    assert clean_workspace is not None
+    active_mon = next(
+        (m for m in monitors if str(m.get("active_workspace") or "") == clean_workspace),
+        None,
+    )
+    if active_mon is not None:
+        target = resolve_capture_target(monitors, monitor=active_mon["name"], region=region)
+        proc = _run_cmd(target["grim_args"], binary=True)
+        raw_png = proc.stdout
+        with Image.open(io.BytesIO(raw_png)) as img:
+            pil_img = img.copy()
+        target["capture_mode"] = "workspace_active"
+        target["monitor"] = active_mon["name"]
+        target["workspace"] = clean_workspace
+        target["workspace_active"] = True
+        return pil_img, raw_png, target
+
+    windows = _list_normalized_windows()
+    ws_windows = [w for w in windows if str(w.get("workspace") or "") == clean_workspace]
+    if not ws_windows:
+        available_ws = sorted({str(w.get("workspace")) for w in windows if w.get("workspace") is not None})
+        raise ValueError(
+            f"No windows found on inactive workspace {clean_workspace!r}. "
+            f"Workspaces with open windows: {', '.join(available_ws) or 'none'}"
+        )
+
+    toplevels = list_foreign_toplevels()
+    if len(ws_windows) == 1:
+        win = ws_windows[0]
+        ident = _match_toplevel_identifier(win, toplevels)
+        if not ident:
+            raise RuntimeError(
+                f"Could not resolve foreign-toplevel capture handle for window {win['address']} "
+                f"on inactive workspace {clean_workspace!r}. If spawned silently, visit that "
+                f"workspace once first."
+            )
+        pil_img, raw_png = _capture_toplevel_image(ident)
+        raw_or_none = raw_png
+        at = win.get("at")
+        size = win.get("size")
+        origin_x = int(at[0]) if isinstance(at, (list, tuple)) and len(at) == 2 else 0
+        origin_y = int(at[1]) if isinstance(at, (list, tuple)) and len(at) == 2 else 0
+        logical_width = (
+            int(size[0])
+            if isinstance(size, (list, tuple)) and len(size) == 2 and int(size[0]) > 0
+            else pil_img.width
+        )
+        logical_height = (
+            int(size[1])
+            if isinstance(size, (list, tuple)) and len(size) == 2 and int(size[1]) > 0
+            else pil_img.height
+        )
+        ws_mon = next((m for m in monitors if m.get("id") == win.get("monitor")), None)
+        effective_region = None
+        if region is not None:
+            pil_img, origin_x, origin_y, logical_width, logical_height = (
+                _crop_image_to_global_region(
+                    pil_img, origin_x, origin_y, logical_width, logical_height, region
+                )
+            )
+            effective_region = [origin_x, origin_y, logical_width, logical_height]
+            raw_or_none = None
+
+        return (
+            pil_img,
+            raw_or_none,
+            {
+                "capture_mode": "workspace_inactive",
+                "monitor": ws_mon["name"] if ws_mon else None,
+                "region": effective_region,
+                "origin_x": origin_x,
+                "origin_y": origin_y,
+                "logical_width": logical_width,
+                "logical_height": logical_height,
+                "workspace": clean_workspace,
+                "workspace_active": False,
+                "windows": [win],
+                "captured_windows": 1,
+                "toplevel_identifier": ident,
+                "capture_warnings": [],
+            },
+        )
+
+    # Multiple windows on inactive workspace: composite back-to-front on monitor canvas
+    ws_mon = next((m for m in monitors if m.get("id") == ws_windows[0].get("monitor")), None)
+    if ws_mon is not None:
+        origin_x = int(ws_mon["x"])
+        origin_y = int(ws_mon["y"])
+        logical_width = int(ws_mon["logical_width"])
+        logical_height = int(ws_mon["logical_height"])
+        mon_scale = float(ws_mon.get("scale") or 1.0)
+    else:
+        boxes = [
+            (int(w["at"][0]), int(w["at"][1]), int(w["size"][0]), int(w["size"][1]))
+            for w in ws_windows
+            if isinstance(w.get("at"), (list, tuple))
+            and len(w["at"]) == 2
+            and isinstance(w.get("size"), (list, tuple))
+            and len(w["size"]) == 2
+            and int(w["size"][0]) > 0
+            and int(w["size"][1]) > 0
+        ]
+        if boxes:
+            origin_x = min(bx for bx, _, _, _ in boxes)
+            origin_y = min(by for _, by, _, _ in boxes)
+            logical_width = max(bx + bw for bx, _, bw, _ in boxes) - origin_x
+            logical_height = max(by + bh for _, by, _, bh in boxes) - origin_y
+        else:
+            origin_x, origin_y, logical_width, logical_height = 0, 0, 1920, 1080
+        mon_scale = 1.0
+
+    canvas_w = max(1, round(logical_width * mon_scale))
+    canvas_h = max(1, round(logical_height * mon_scale))
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (18, 18, 22))
+
+    ordered = sorted(
+        ws_windows,
+        key=lambda w: (1 if w.get("floating") else 0, -int(w.get("focusHistoryID", 999999))),
+    )
+    warnings: list[str] = []
+    captured_windows: list[dict[str, Any]] = []
+    for w in ordered:
+        ident = _match_toplevel_identifier(w, toplevels)
+        if not ident:
+            warnings.append(f"No toplevel handle for {w['address']} ({w['class']!r})")
+            continue
+        try:
+            win_img, _ = _capture_toplevel_image(ident)
+        except Exception as exc:
+            warnings.append(f"Failed capturing {w['address']} ({w['class']!r}): {exc}")
+            continue
+
+        at = w.get("at")
+        size = w.get("size")
+        if (
+            isinstance(at, (list, tuple))
+            and len(at) == 2
+            and isinstance(size, (list, tuple))
+            and len(size) == 2
+            and int(size[0]) > 0
+            and int(size[1]) > 0
+        ):
+            dst_x = round((int(at[0]) - origin_x) * mon_scale)
+            dst_y = round((int(at[1]) - origin_y) * mon_scale)
+            dst_w = max(1, round(int(size[0]) * mon_scale))
+            dst_h = max(1, round(int(size[1]) * mon_scale))
+        else:
+            dst_x, dst_y = 0, 0
+            dst_w, dst_h = win_img.size
+
+        if win_img.size != (dst_w, dst_h):
+            win_img = win_img.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
+
+        if win_img.mode == "RGBA":
+            canvas.paste(win_img, (dst_x, dst_y), mask=win_img.getchannel("A"))
+        else:
+            canvas.paste(win_img.convert("RGB"), (dst_x, dst_y))
+        captured_windows.append(w)
+
+    if not captured_windows:
+        raise RuntimeError(
+            f"Failed to capture any window on inactive workspace {clean_workspace!r} "
+            f"({'; '.join(warnings)}). If windows were spawned silently, visit the workspace once first."
+        )
+
+    effective_region = None
+    out_img = canvas
+    if region is not None:
+        out_img, origin_x, origin_y, logical_width, logical_height = (
+            _crop_image_to_global_region(
+                canvas, origin_x, origin_y, logical_width, logical_height, region
+            )
+        )
+        effective_region = [origin_x, origin_y, logical_width, logical_height]
+
+    return (
+        out_img,
+        None,
+        {
+            "capture_mode": "workspace_inactive_stitched",
+            "monitor": ws_mon["name"] if ws_mon else None,
+            "region": effective_region,
+            "origin_x": origin_x,
+            "origin_y": origin_y,
+            "logical_width": logical_width,
+            "logical_height": logical_height,
+            "workspace": clean_workspace,
+            "workspace_active": False,
+            "windows": captured_windows,
+            "captured_windows": len(captured_windows),
+            "capture_warnings": warnings,
+        },
+    )
+
+
+def _find_text_matches(
+    query: str,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    case_sensitive: bool = False,
+    match_mode: str = "contains",
+    min_confidence: float = 30.0,
+    window: str | None = None,
+    workspace: str | None = None,
+) -> dict[str, Any]:
+    """Capture screen/window/workspace and run tesseract TSV OCR to locate text coordinates."""
+    monitors = get_monitors()
+    pil_img, raw_png, target = _capture_raw_image(
+        monitors=monitors,
+        monitor=monitor,
+        region=region,
+        window=window,
+        workspace=workspace,
+    )
+    raw_w, raw_h = pil_img.size
+    if raw_png is None:
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        raw_png = buf.getvalue()
+
+    scale_x = target["logical_width"] / raw_w
+    scale_y = target["logical_height"] / raw_h
+
+    tess_proc = _run_cmd(
+        ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6", "-l", "eng", "tsv"],
+        binary=True,
+        input_data=raw_png,
+    )
+    tsv_text = tess_proc.stdout.decode("utf-8", errors="replace")
+    matches = parse_tesseract_tsv(
+        tsv_text=tsv_text,
+        query=query,
+        origin_x=target["origin_x"],
+        origin_y=target["origin_y"],
+        scale_x=scale_x,
+        scale_y=scale_y,
+        case_sensitive=case_sensitive,
+        match_mode=match_mode,
+        min_confidence=min_confidence,
+    )
+    capture_meta: dict[str, Any] = {
+        "capture_mode": target.get("capture_mode", "monitor"),
+        "monitor": target["monitor"],
+        "region": target["region"],
+        "origin_x": target["origin_x"],
+        "origin_y": target["origin_y"],
+        "logical_width": target["logical_width"],
+        "logical_height": target["logical_height"],
+    }
+    for key in ("workspace", "workspace_active", "toplevel_identifier", "captured_windows", "capture_warnings"):
+        if key in target:
+            capture_meta[key] = target[key]
+    if "window" in target:
+        w = target["window"]
+        capture_meta["window"] = {
+            "address": w["address"],
+            "class": w["class"],
+            "title": w["title"],
+            "workspace": w["workspace"],
+        }
+
+    return {
+        "query": query,
+        "count": len(matches),
+        "matches": matches,
+        "capture": capture_meta,
+    }
+
+
+def _capture_screenshot_parts(
+    max_width: int = 1280,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    after_ms: int = 0,
+    image_format: str = "png",
+    quality: int = 82,
+    grid: bool = False,
+    grid_step: int = 100,
+    interruptible: bool = False,
+    window: str | None = None,
+    workspace: str | None = None,
+) -> tuple[FastMCPImage, dict[str, Any]] | None:
+    """Capture a screenshot, optionally wait, downscale, draw grid, and encode PNG/JPEG."""
+    if after_ms > 0:
+        delay = min(after_ms, 10000) / 1000.0
+        if interruptible:
+            if _interruptible_sleep(delay):
+                return None
+        else:
+            time.sleep(delay)
+
+    fmt = image_format.strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in ("png", "jpeg"):
+        raise ValueError("image_format must be 'png' or 'jpeg'")
+    clamped_quality = max(30, min(95, int(quality)))
+
+    monitors = get_monitors()
+    img, _, target = _capture_raw_image(
+        monitors=monitors,
+        monitor=monitor,
+        region=region,
+        window=window,
+        workspace=workspace,
+    )
+
+    logical_width = target["logical_width"]
+    logical_height = target["logical_height"]
+
+    raw_width, raw_height = img.size
+    if max_width > 0 and raw_width > max_width:
+        new_height = max(1, round(raw_height * (max_width / raw_width)))
+        resized = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+    else:
+        resized = img.copy()
+
+    if grid:
+        resized = draw_coordinate_grid(
+            resized,
+            origin_x=target["origin_x"],
+            origin_y=target["origin_y"],
+            logical_width=logical_width,
+            logical_height=logical_height,
+            grid_step=grid_step,
+        )
+
+    out_buf = io.BytesIO()
+    if fmt == "jpeg":
+        resized.convert("RGB").save(out_buf, format="JPEG", quality=clamped_quality, optimize=True)
+    else:
+        resized.save(out_buf, format="PNG", optimize=True)
+    out_width, out_height = resized.size
+    encoded_bytes = out_buf.getvalue()
+
+    scale_x = logical_width / out_width
+    scale_y = logical_height / out_height
+
+    metadata: dict[str, Any] = {
+        "capture_mode": target.get("capture_mode", "monitor"),
+        "monitor": target["monitor"],
+        "region": target["region"],
+        "origin_x": target["origin_x"],
+        "origin_y": target["origin_y"],
+        "original_width": logical_width,
+        "original_height": logical_height,
+        "raw_pixel_width": raw_width,
+        "raw_pixel_height": raw_height,
+        "image_width": out_width,
+        "image_height": out_height,
+        "image_format": fmt,
+        "grid": bool(grid),
+        "grid_step": max(25, int(grid_step)) if grid else None,
+        "scale_factor": scale_x,
+        "scale_x": scale_x,
+        "scale_y": scale_y,
+        "coordinate_formula": (
+            "global_x = round(origin_x + image_x * scale_x); "
+            "global_y = round(origin_y + image_y * scale_y)"
+        ),
+        "monitors": monitors,
+        "agent_stopped": is_stopped(),
+    }
+    for key in (
+        "workspace",
+        "workspace_active",
+        "window",
+        "windows",
+        "captured_windows",
+        "toplevel_identifier",
+        "capture_warnings",
+    ):
+        if key in target:
+            metadata[key] = target[key]
+
+    return FastMCPImage(data=encoded_bytes, format=fmt), metadata
+
+
+def _maybe_attach_post_screenshot(
+    result_dict: dict[str, Any],
+    screenshot_after_ms: int | None,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    max_width: int = 1280,
+    image_format: str = "jpeg",
+    quality: int = 82,
+    grid: bool = False,
+    grid_step: int = 100,
+) -> str | list[Any]:
+    """Attach an optional post-action verification screenshot (JPEG by default) to a tool result."""
+    if screenshot_after_ms is None:
+        return json.dumps(result_dict)
+
+    captured = _capture_screenshot_parts(
+        max_width=max_width,
+        monitor=monitor,
+        region=region,
+        after_ms=screenshot_after_ms,
+        image_format=image_format,
+        quality=quality,
+        grid=grid,
+        grid_step=grid_step,
+        interruptible=True,
+    )
+    if captured is None:
+        return ABORTED_MSG
+
+    img_obj, meta = captured
+    result_dict["screenshot"] = meta
+    return [img_obj, json.dumps(result_dict, indent=2)]
+
+
+@mcp.tool(output_schema=None)
+def screenshot(
+    max_width: int = 1280,
+    monitor: str | None = None,
+    after_ms: int = 0,
+    region: list[int] | None = None,
+    image_format: str | None = None,
+    quality: int = 82,
+    grid: bool = False,
+    grid_step: int = 100,
+    window: str | None = None,
+    workspace: str | None = None,
+) -> str | list[Any]:
+    """Capture the screen, a specific window, or an (in)active workspace without switching focus.
+
+    Args:
+        max_width: Maximum width in pixels for the returned image (default 1280). Set <= 0 to keep raw size.
+        monitor: Optional Hyprland output name (e.g. 'eDP-1', 'HDMI-A-1'), or 'all' for full virtual desktop.
+                 Defaults to the currently focused monitor. Cannot be combined with window or workspace.
+        after_ms: Optional interruptible delay in milliseconds (capped at 10000ms) before capturing.
+        region: Optional global logical crop box [x, y, width, height].
+        image_format: Output format 'jpeg' or 'png'. Defaults to 'jpeg' when max_width > 0 (downscaling),
+                      and 'png' when max_width <= 0.
+        quality: JPEG quality 30-95 (default 82).
+        grid: Overlay subtle labeled global (x, y) grid lines directly on the screenshot.
+        grid_step: Grid spacing in global logical pixels when grid=True (default 100).
+        window: Optional window selector (address like '0x...', class, or title substring).
+                Captures that window directly via `grim -T` even if on an inactive workspace
+                (reflects its last rendered frame; silently spawned windows may need one visit first).
+        workspace: Optional workspace name/ID (e.g. '1', '21'). Active workspaces capture directly via
+                   their monitor output; inactive workspaces capture via `grim -T` (or stitch multi-window
+                   layouts) without switching workspaces or moving focus.
+    """
+    resolved_format = image_format if image_format is not None else ("jpeg" if max_width > 0 else "png")
+    captured = _capture_screenshot_parts(
+        max_width=max_width,
+        monitor=monitor,
+        region=region,
+        after_ms=after_ms,
+        image_format=resolved_format,
+        quality=quality,
+        grid=grid,
+        grid_step=grid_step,
+        interruptible=after_ms > 0,
+        window=window,
+        workspace=workspace,
+    )
+    if captured is None:
+        return ABORTED_MSG
+    img_obj, metadata = captured
+    return [img_obj, json.dumps(metadata, indent=2)]
+
+
+@mcp.tool()
+def find_text(
+    query: str,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    case_sensitive: bool = False,
+    match_mode: str = "contains",
+    min_confidence: float = 30.0,
+    window: str | None = None,
+    workspace: str | None = None,
+) -> str:
+    """Locate visible text via tesseract OCR on screen, window, or (in)active workspace.
+
+    Supports optional `window` (address/class/title) or `workspace` ('1', '21', etc.) to OCR
+    inactive workspaces/windows without switching focus. Returns JSON matches sorted top-to-bottom,
+    left-to-right with x, y, bbox, and target_size without adding image tokens to context.
+    """
+    return json.dumps(
+        _find_text_matches(
+            query=query,
+            monitor=monitor,
+            region=region,
+            case_sensitive=case_sensitive,
+            match_mode=match_mode,
+            min_confidence=min_confidence,
+            window=window,
+            workspace=workspace,
+        ),
+        indent=2,
+    )
+
+
+def _move_cursor_path(path: list[tuple[int, int, float]]) -> bool:
+    """Move cursor along a path via Hyprland IPC; returns True if aborted by kill-switch."""
+    for px, py, dt in path:
+        if is_stopped():
+            return True
+        _hypr_dispatch(f"hl.dsp.cursor.move({{ x = {px}, y = {py} }})")
+        if _interruptible_sleep(dt):
+            return True
+    return False
+
+
+@mcp.tool(output_schema=None)
+def move_and_click(
+    x: int,
+    y: int,
+    button: str = "left",
+    double_click: bool = False,
+    click_offset: bool | None = None,
+    target_size: int | None = None,
+    fast: bool = False,
+    cadence: str | None = None,
+    screenshot_after_ms: int | None = None,
+    screenshot_region: list[int] | None = None,
+    screenshot_max_width: int = 1280,
+    screenshot_grid: bool = False,
+) -> str | list[Any]:
+    """Move cursor along a cubic Bézier curve to (x, y) via Hyprland IPC and click via ydotool.
+
+    Args:
+        x: Global X coordinate to click.
+        y: Global Y coordinate to click.
+        button: Mouse button ('left', 'right', or 'middle').
+        double_click: Whether to click twice.
+        click_offset: Optional override for 2-5px randomized click jitter.
+            None (default, auto): applies offset only inside a browser window when target_size >= 28 px.
+            True: always apply 2-5px offset. False: always click exact (x, y).
+        target_size: Optional minimum pixel dimension of the target element for auto offset margin.
+        fast: Shorthand for cadence='fast'.
+        cadence: Optional timing cadence ('human', 'fast', or 'minimal'/'instant').
+        screenshot_after_ms: Optional post-click wait (ms) to capture and attach a JPEG verification screenshot.
+        screenshot_region: Optional [x, y, width, height] crop for the attached screenshot.
+        screenshot_max_width: Max width for the attached screenshot (default 1280).
+        screenshot_grid: Overlay coordinate grid on the attached screenshot.
+
+    Checks STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before starting and before every step of the movement loop.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    mode = resolve_cadence(cadence, fast)
+    btn_key = button.strip().lower()
+    if btn_key not in _BUTTON_CODES:
+        raise ValueError(f"Unsupported button '{button}'. Choose from: left, right, middle.")
+    btn_code = _BUTTON_CODES[btn_key]
+
+    start = _read_cursor_pos()
+    active_win = _try_get_active_window() if click_offset is None else None
+    apply_offset, offset_reason = should_apply_click_offset(
+        x, y, click_offset, target_size, active_win
+    )
+    target_x, target_y = pick_click_offset(x, y) if apply_offset else (x, y)
+    path = generate_bezier_path(start, (target_x, target_y), cadence=mode)
+    target_mon = _try_monitor_at_point(target_x, target_y)
+    detail = f"{'Double-click' if double_click else 'Click'} {btn_key} @ ({target_x}, {target_y})"
+
+    with _active_action("move_and_click", detail, monitor=target_mon):
+        if _move_cursor_path(path):
+            return ABORTED_MSG
+
+        if mode == "minimal":
+            pre_click_pause = random.uniform(0.010, 0.020)
+        elif mode == "fast":
+            pre_click_pause = random.uniform(0.025, 0.050)
+        else:
+            pre_click_pause = random.uniform(0.080, 0.200)
+        if _interruptible_sleep(pre_click_pause):
+            return ABORTED_MSG
+
+        if is_stopped():
+            return ABORTED_MSG
+        _run_cmd(["ydotool", "click", btn_code])
+
+        if double_click:
+            if mode == "minimal":
+                dbl_pause = random.uniform(0.020, 0.035)
+            elif mode == "fast":
+                dbl_pause = random.uniform(0.035, 0.065)
+            else:
+                dbl_pause = random.uniform(0.065, 0.130)
+            if _interruptible_sleep(dbl_pause):
+                return ABORTED_MSG
+            if is_stopped():
+                return ABORTED_MSG
+            _run_cmd(["ydotool", "click", btn_code])
+
+    result_dict: dict[str, Any] = {
+        "status": "ok",
+        "requested": {"x": x, "y": y},
+        "clicked": {"x": target_x, "y": target_y},
+        "click_offset_applied": apply_offset,
+        "click_offset_reason": offset_reason,
+        "button": btn_key,
+        "double_click": double_click,
+        "fast": mode in ("fast", "minimal"),
+        "cadence": mode,
+        "steps": len(path),
+        "monitor": target_mon,
+    }
+    return _maybe_attach_post_screenshot(
+        result_dict,
+        screenshot_after_ms=screenshot_after_ms,
+        region=screenshot_region,
+        max_width=screenshot_max_width,
+        image_format="jpeg",
+        grid=screenshot_grid,
+    )
+
+
+@mcp.tool(output_schema=None)
+def drag(
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    button: str = "left",
+    fast: bool = False,
+    cadence: str | None = None,
+    hold_ms: int = 60,
+    screenshot_after_ms: int | None = None,
+    screenshot_region: list[int] | None = None,
+    screenshot_max_width: int = 1280,
+    screenshot_grid: bool = False,
+) -> str | list[Any]:
+    """Drag from (start_x, start_y) to (end_x, end_y) holding a mouse button safely via ydotool.
+
+    Wraps the held mouse button in try/finally so STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) or errors always release it.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    mode = resolve_cadence(cadence, fast)
+    btn_key = button.strip().lower()
+    if btn_key not in _BUTTON_DOWN_CODES:
+        raise ValueError(f"Unsupported button '{button}'. Choose from: left, right, middle.")
+    down_code = _BUTTON_DOWN_CODES[btn_key]
+    up_code = _BUTTON_UP_CODES[btn_key]
+
+    cur = _read_cursor_pos()
+    approach_path = generate_bezier_path(cur, (start_x, start_y), cadence=mode)
+    drag_path = generate_bezier_path((start_x, start_y), (end_x, end_y), cadence=mode)
+    target_mon = _try_monitor_at_point(end_x, end_y)
+    detail = f"Drag {btn_key} ({start_x},{start_y})->({end_x},{end_y})"
+
+    aborted = False
+    button_held = False
+    with _active_action("drag", detail, monitor=target_mon):
+        if _move_cursor_path(approach_path):
+            return ABORTED_MSG
+
+        settle = (
+            random.uniform(0.015, 0.030)
+            if mode == "minimal"
+            else (random.uniform(0.025, 0.045) if mode == "fast" else random.uniform(0.050, 0.090))
+        )
+        if _interruptible_sleep(settle) or is_stopped():
+            return ABORTED_MSG
+
+        _run_cmd(["ydotool", "click", down_code])
+        button_held = True
+        try:
+            hold_sec = min(max(0, int(hold_ms)), 1000) / 1000.0
+            if _interruptible_sleep(hold_sec):
+                aborted = True
+            elif _move_cursor_path(drag_path):
+                aborted = True
+            else:
+                pre_release = random.uniform(0.015, 0.030) if mode == "minimal" else random.uniform(0.025, 0.050)
+                if _interruptible_sleep(pre_release):
+                    aborted = True
+        finally:
+            if button_held:
+                _run_cmd(["ydotool", "click", up_code], check=False)
+
+    if aborted:
+        return ABORTED_MSG
+
+    return _maybe_attach_post_screenshot(
+        {
+            "status": "ok",
+            "start": {"x": start_x, "y": start_y},
+            "end": {"x": end_x, "y": end_y},
+            "button": btn_key,
+            "cadence": mode,
+            "fast": mode in ("fast", "minimal"),
+            "approach_steps": len(approach_path),
+            "drag_steps": len(drag_path),
+            "monitor": target_mon,
+        },
+        screenshot_after_ms=screenshot_after_ms,
+        region=screenshot_region,
+        max_width=screenshot_max_width,
+        image_format="jpeg",
+        grid=screenshot_grid,
+    )
+
+
+@mcp.tool()
+def type_text(text: str, fast: bool = False, cadence: str | None = None) -> str:
+    """Type text character-by-character via ydotool uinput (wtype fallback for non-ASCII).
+
+    Bypasses Wayland virtual-keyboard / fcitx5 punctuation drops while preserving
+    STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) checks before every character. Supports cadence='human'|'fast'|'minimal'.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    mode = resolve_cadence(cadence, fast)
+    total = len(text)
+    detail = f"Typing {total} char{'s' if total != 1 else ''}"
+    with _active_action("type_text", detail):
+        for idx, ch in enumerate(text):
+            if is_stopped():
+                return ABORTED_MSG
+
+            if ch in ("\n", "\r"):
+                _run_cmd(["ydotool", "key", "28:1", "28:0"])
+            elif ch == "\t":
+                _run_cmd(["ydotool", "key", "15:1", "15:0"])
+            elif ord(ch) < 128:
+                _run_cmd(
+                    ["ydotool", "type", "--key-delay=0", "--key-hold=12", "--file", "-"],
+                    input_data=ch,
+                )
+            else:
+                _run_cmd(["wtype", "--", ch])
+
+            if idx < total - 1:
+                if mode == "minimal":
+                    delay = random.uniform(0.005, 0.012)
+                elif mode == "fast":
+                    delay = random.uniform(0.015, 0.035)
+                else:
+                    delay = random.uniform(0.045, 0.160)
+                    if ch == " " and random.random() < 0.35:
+                        delay += random.uniform(0.090, 0.240)
+                if _interruptible_sleep(delay):
+                    return ABORTED_MSG
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "characters_typed": total,
+            "fast": mode in ("fast", "minimal"),
+            "cadence": mode,
+        }
+    )
+
+
+@mcp.tool()
+def paste_text(text: str, restore_clipboard: bool = False) -> str:
+    """Copy text to the Wayland clipboard with wl-copy and paste it via ydotool key.
+
+    Automatically uses Ctrl+Shift+V inside terminal windows and Ctrl+V elsewhere.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    previous_clipboard: str | None = None
+    if restore_clipboard:
+        try:
+            prev = _run_cmd(["wl-paste", "--no-newline"], check=False)
+            if prev.returncode == 0:
+                previous_clipboard = str(prev.stdout)
+        except Exception:
+            previous_clipboard = None
+
+    active_win = _try_get_active_window()
+    is_term = _is_terminal_window(active_win)
+    mod_codes = [_MOD_CODES["CTRL"], _MOD_CODES["SHIFT"]] if is_term else [_MOD_CODES["CTRL"]]
+    paste_cmd = build_ydotool_key_args(_KEY_CODES["v"], mod_codes)
+
+    detail = f"Pasting {len(text)} char{'s' if len(text) != 1 else ''}"
+    with _active_action("paste_text", detail):
+        if is_stopped():
+            return ABORTED_MSG
+        _wl_copy(text)
+
+        if _interruptible_sleep(0.04):
+            return ABORTED_MSG
+        if is_stopped():
+            return ABORTED_MSG
+
+        _run_cmd(paste_cmd)
+
+        if restore_clipboard and previous_clipboard is not None:
+            if _interruptible_sleep(0.06):
+                return ABORTED_MSG
+            _wl_copy(previous_clipboard)
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "characters_pasted": len(text),
+            "terminal_paste": is_term,
+            "clipboard_restored": restore_clipboard and previous_clipboard is not None,
+        }
+    )
+
+
+@mcp.tool()
+def press_key(key: str, modifiers: str = "", repeat: int = 1) -> str:
+    """Press a single key or modifier chord via kernel uinput (`ydotool key`).
+
+    Supports navigation/editing/punctuation names like Home, End, Delete, BackSpace,
+    Return, Tab, Escape, minus, KP_Subtract, period, F1-F12, and letters/digits.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+    if repeat < 1:
+        raise ValueError("repeat must be >= 1")
+
+    key_code = resolve_evdev_key(key)
+    if key_code is None:
+        raise ValueError(
+            f"Unsupported key {key!r} for press_key. Examples: Home, End, Delete, BackSpace, "
+            "Return, Tab, Escape, minus, KP_Subtract, period, Up, Down, Left, Right, a-z, 0-9, F1-F12."
+        )
+
+    mod_codes = resolve_evdev_modifiers(modifiers)
+    if mod_codes is None:
+        raise ValueError(
+            f"Unsupported modifiers {modifiers!r}. Supported: CTRL, SHIFT, ALT, SUPER."
+        )
+
+    cmd = build_ydotool_key_args(key_code, mod_codes)
+    norm_mods = normalize_modifiers(modifiers)
+    detail = f"Key {norm_mods + '+' if norm_mods else ''}{key.strip()}"
+
+    with _active_action("press_key", detail):
+        for idx in range(repeat):
+            if is_stopped():
+                return ABORTED_MSG
+            _run_cmd(cmd)
+            if idx < repeat - 1:
+                if _interruptible_sleep(random.uniform(0.040, 0.090)):
+                    return ABORTED_MSG
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "key": key.strip(),
+            "key_code": key_code,
+            "modifiers": norm_mods,
+            "mod_codes": mod_codes,
+            "repeat": repeat,
+        }
+    )
+
+
+@mcp.tool()
+def hotkey(modifiers: str, key: str, window: str = "activewindow") -> str:
+    """Send a keybind chord reliably via ydotool key (activewindow) or Hyprland send_key_state.
+
+    Checks STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before dispatching.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    clean_key = key.strip()
+    if not clean_key:
+        raise ValueError("key must not be empty")
+
+    norm_mods = normalize_modifiers(modifiers)
+    clean_window = window.strip()
+    detail = f"Hotkey {norm_mods + '+' if norm_mods else ''}{clean_key}"
+
+    if not clean_window or clean_window == "activewindow":
+        key_code = resolve_evdev_key(clean_key)
+        mod_codes = resolve_evdev_modifiers(modifiers)
+        if key_code is not None and mod_codes is not None:
+            cmd = build_ydotool_key_args(key_code, mod_codes)
+            with _active_action("hotkey", detail):
+                if is_stopped():
+                    return ABORTED_MSG
+                _run_cmd(cmd)
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "backend": "ydotool",
+                    "modifiers": norm_mods,
+                    "key": clean_key,
+                    "window": window,
+                }
+            )
+
+    base_fields = [f"mods = {_lua_str(norm_mods)}", f"key = {_lua_str(clean_key)}"]
+    if clean_window and clean_window != "activewindow":
+        base_fields.append(f"window = {_lua_str(clean_window)}")
+
+    down_expr = f"hl.dsp.send_key_state({{ {', '.join(base_fields)}, state = \"down\" }})"
+    up_expr = f"hl.dsp.send_key_state({{ {', '.join(base_fields)}, state = \"up\" }})"
+
+    with _active_action("hotkey", detail):
+        if is_stopped():
+            return ABORTED_MSG
+        _hypr_dispatch(down_expr)
+        try:
+            if _interruptible_sleep(0.04):
+                return ABORTED_MSG
+        finally:
+            with contextlib.suppress(Exception):
+                _hypr_dispatch(up_expr)
+
+    return json.dumps(
+        {
+            "status": "ok",
+            "backend": "hyprland_key_state",
+            "modifiers": norm_mods,
+            "key": clean_key,
+            "window": window,
+        }
+    )
+
+
+@mcp.tool(output_schema=None)
+def scroll(
+    direction: str,
+    amount: int,
+    screenshot_after_ms: int | None = None,
+    screenshot_region: list[int] | None = None,
+    screenshot_max_width: int = 1280,
+    screenshot_grid: bool = False,
+) -> str | list[Any]:
+    """Scroll via ydotool in uneven, human-like increments, with optional post-scroll screenshot.
+
+    Checks STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before starting and before every scroll increment.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    dir_key = direction.strip().lower()
+    if dir_key not in _SCROLL_DIRS:
+        raise ValueError(f"Unsupported direction '{direction}'. Choose from: up, down, left, right.")
+    if amount <= 0:
+        raise ValueError("amount must be a positive integer")
+
+    dx, dy = _SCROLL_DIRS[dir_key]
+    chunks = plan_scroll_chunks(amount)
+    detail = f"Scroll {dir_key} x{amount}"
+
+    with _active_action("scroll", detail):
+        for idx, chunk in enumerate(chunks):
+            if is_stopped():
+                return ABORTED_MSG
+            _run_cmd(["ydotool", "mousemove", "--wheel", "--", str(dx * chunk), str(dy * chunk)])
+            if idx < len(chunks) - 1:
+                if _interruptible_sleep(random.uniform(0.035, 0.115)):
+                    return ABORTED_MSG
+
+    return _maybe_attach_post_screenshot(
+        {
+            "status": "ok",
+            "direction": dir_key,
+            "amount": amount,
+            "chunks": chunks,
+        },
+        screenshot_after_ms=screenshot_after_ms,
+        region=screenshot_region,
+        max_width=screenshot_max_width,
+        image_format="jpeg",
+        grid=screenshot_grid,
+    )
+
+
+@mcp.tool(output_schema=None)
+def click_and_type(
+    x: int,
+    y: int,
+    text: str,
+    button: str = "left",
+    double_click: bool = False,
+    clear_existing: bool = False,
+    submit: bool = False,
+    use_paste: bool = False,
+    click_offset: bool | None = None,
+    target_size: int | None = None,
+    fast: bool = False,
+    cadence: str | None = None,
+    screenshot_after_ms: int | None = None,
+    screenshot_region: list[int] | None = None,
+    screenshot_max_width: int = 1280,
+    screenshot_grid: bool = False,
+) -> str | list[Any]:
+    """Click a target, optionally clear existing text, type or paste text, and optionally press Enter.
+
+    Reduces multi-step form entry from 3-5 MCP round-trips into one interruptible call.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    mode = resolve_cadence(cadence, fast)
+    click_res = move_and_click(
+        x=x,
+        y=y,
+        button=button,
+        double_click=double_click,
+        click_offset=click_offset,
+        target_size=target_size,
+        cadence=mode,
+    )
+    if click_res == ABORTED_MSG:
+        return ABORTED_MSG
+
+    assert isinstance(click_res, str)
+    settle_pause = (
+        random.uniform(0.012, 0.025)
+        if mode == "minimal"
+        else (random.uniform(0.025, 0.050) if mode == "fast" else random.uniform(0.050, 0.090))
+    )
+    if _interruptible_sleep(settle_pause):
+        return ABORTED_MSG
+
+    if clear_existing:
+        if is_stopped():
+            return ABORTED_MSG
+        _run_cmd(build_ydotool_key_args(_KEY_CODES["a"], [_MOD_CODES["CTRL"]]))
+        if _interruptible_sleep(random.uniform(0.015, 0.030) if mode == "minimal" else random.uniform(0.030, 0.060)):
+            return ABORTED_MSG
+        if is_stopped():
+            return ABORTED_MSG
+        _run_cmd(build_ydotool_key_args(_KEY_CODES["backspace"], []))
+        if _interruptible_sleep(random.uniform(0.015, 0.030) if mode == "minimal" else random.uniform(0.030, 0.060)):
+            return ABORTED_MSG
+
+    text_res = paste_text(text) if use_paste else type_text(text, cadence=mode)
+    if text_res == ABORTED_MSG:
+        return ABORTED_MSG
+
+    if submit:
+        submit_pause = (
+            random.uniform(0.012, 0.025)
+            if mode == "minimal"
+            else (random.uniform(0.025, 0.050) if mode == "fast" else random.uniform(0.035, 0.075))
+        )
+        if _interruptible_sleep(submit_pause):
+            return ABORTED_MSG
+        if is_stopped():
+            return ABORTED_MSG
+        _run_cmd(build_ydotool_key_args(_KEY_CODES["enter"], []))
+
+    return _maybe_attach_post_screenshot(
+        {
+            "status": "ok",
+            "click": json.loads(click_res),
+            "text_result": json.loads(text_res),
+            "cleared_existing": clear_existing,
+            "submitted": submit,
+            "used_paste": use_paste,
+            "fast": mode in ("fast", "minimal"),
+            "cadence": mode,
+        },
+        screenshot_after_ms=screenshot_after_ms,
+        region=screenshot_region,
+        max_width=screenshot_max_width,
+        image_format="jpeg",
+        grid=screenshot_grid,
+    )
+
+
+_SUPPORTED_MACRO_ACTIONS = (
+    "click",
+    "click_text",
+    "drag",
+    "type",
+    "paste",
+    "key",
+    "hotkey",
+    "scroll",
+    "sleep",
+    "switch_workspace",
+    "focus_window",
+)
+
+
+@mcp.tool(output_schema=None)
+def run_actions(
+    steps: list[dict[str, Any]],
+    default_cadence: str | None = None,
+    screenshot_after_ms: int | None = None,
+    screenshot_monitor: str | None = None,
+    screenshot_region: list[int] | None = None,
+    screenshot_max_width: int = 1280,
+    screenshot_format: str = "jpeg",
+    screenshot_quality: int = 82,
+    screenshot_grid: bool = False,
+    screenshot_grid_step: int = 100,
+) -> str | list[Any]:
+    """Execute a batch macro of desktop actions in a single MCP turn, checking STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before every step.
+
+    Supported step dicts (keyed by "action"):
+      - {"action": "click", "x": int, "y": int, ...optional button/double_click/click_offset/target_size/fast/cadence}
+      - {"action": "click_text", "query": str, ...optional region/monitor/occurrence/match_mode/case_sensitive/button/double_click/click_offset/target_size/fast/cadence}
+      - {"action": "drag", "start_x": int, "start_y": int, "end_x": int, "end_y": int, ...optional button/fast/cadence/hold_ms}
+      - {"action": "type", "text": str, ...optional fast/cadence}
+      - {"action": "paste", "text": str, ...optional restore_clipboard}
+      - {"action": "key", "key": str, ...optional modifiers/repeat}
+      - {"action": "hotkey", "modifiers": str, "key": str, ...optional window}
+      - {"action": "scroll", "direction": str, "amount": int}
+      - {"action": "sleep", "ms": int}
+      - {"action": "switch_workspace", "workspace": str, ...optional monitor}
+      - {"action": "focus_window", ...optional address/window_class/title}
+    """
+    if is_stopped():
+        return ABORTED_MSG
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("steps must be a non-empty list of action objects")
+    if default_cadence is not None:
+        resolve_cadence(default_cadence)
+
+    step_results: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps):
+        if is_stopped():
+            return ABORTED_MSG
+        if not isinstance(step, dict) or not step.get("action"):
+            raise ValueError(f"Step {idx} must be an object with an 'action' field")
+
+        action = str(step["action"]).strip().lower()
+        step_cadence = step.get("cadence", default_cadence)
+        res_str: str | list[Any]
+        if action == "click":
+            res_str = move_and_click(
+                x=int(step["x"]),
+                y=int(step["y"]),
+                button=str(step.get("button", "left")),
+                double_click=bool(step.get("double_click", False)),
+                click_offset=step.get("click_offset"),
+                target_size=step.get("target_size"),
+                fast=bool(step.get("fast", False)),
+                cadence=step_cadence,
+            )
+        elif action == "click_text":
+            ocr = _find_text_matches(
+                query=str(step["query"]),
+                monitor=step.get("monitor"),
+                region=step.get("region"),
+                case_sensitive=bool(step.get("case_sensitive", False)),
+                match_mode=str(step.get("match_mode", "contains")),
+                min_confidence=float(step.get("min_confidence", 30.0)),
+            )
+            occ = int(step.get("occurrence", 0))
+            matches = ocr["matches"]
+            if occ < 0 or occ >= len(matches):
+                raise ValueError(
+                    f"click_text step {idx} could not find occurrence {occ} for {step['query']!r} "
+                    f"(found {len(matches)} matches)"
+                )
+            match = matches[occ]
+            res_str = move_and_click(
+                x=int(match["x"]),
+                y=int(match["y"]),
+                button=str(step.get("button", "left")),
+                double_click=bool(step.get("double_click", False)),
+                click_offset=step.get("click_offset"),
+                target_size=step.get("target_size", match["target_size"]),
+                fast=bool(step.get("fast", False)),
+                cadence=step_cadence,
+            )
+        elif action == "drag":
+            res_str = drag(
+                start_x=int(step["start_x"]),
+                start_y=int(step["start_y"]),
+                end_x=int(step["end_x"]),
+                end_y=int(step["end_y"]),
+                button=str(step.get("button", "left")),
+                fast=bool(step.get("fast", False)),
+                cadence=step_cadence,
+                hold_ms=int(step.get("hold_ms", 60)),
+            )
+        elif action == "type":
+            res_str = type_text(
+                text=str(step["text"]),
+                fast=bool(step.get("fast", False)),
+                cadence=step_cadence,
+            )
+        elif action == "paste":
+            res_str = paste_text(
+                text=str(step["text"]),
+                restore_clipboard=bool(step.get("restore_clipboard", False)),
+            )
+        elif action == "key":
+            res_str = press_key(
+                key=str(step["key"]),
+                modifiers=str(step.get("modifiers", "")),
+                repeat=int(step.get("repeat", 1)),
+            )
+        elif action == "hotkey":
+            res_str = hotkey(
+                modifiers=str(step.get("modifiers", "")),
+                key=str(step["key"]),
+                window=str(step.get("window", "activewindow")),
+            )
+        elif action == "scroll":
+            res_str = scroll(
+                direction=str(step["direction"]),
+                amount=int(step["amount"]),
+            )
+        elif action == "sleep":
+            ms = min(max(0, int(step["ms"])), 10000)
+            if _interruptible_sleep(ms / 1000.0):
+                return ABORTED_MSG
+            res_str = json.dumps({"status": "ok", "slept_ms": ms})
+        elif action == "switch_workspace":
+            res_str = switch_workspace(
+                workspace=str(step["workspace"]),
+                monitor=step.get("monitor"),
+            )
+        elif action == "focus_window":
+            res_str = focus_window(
+                address=step.get("address"),
+                window_class=step.get("window_class"),
+                title=step.get("title"),
+            )
+        else:
+            raise ValueError(
+                f"Unknown macro action {action!r} at step {idx}. "
+                f"Supported: {', '.join(_SUPPORTED_MACRO_ACTIONS)}"
+            )
+
+        if res_str == ABORTED_MSG:
+            return ABORTED_MSG
+        assert isinstance(res_str, str)
+        step_results.append({"step": idx, "action": action, "result": json.loads(res_str)})
+
+    return _maybe_attach_post_screenshot(
+        {
+            "status": "ok",
+            "steps_executed": len(step_results),
+            "results": step_results,
+        },
+        screenshot_after_ms=screenshot_after_ms,
+        monitor=screenshot_monitor,
+        region=screenshot_region,
+        max_width=screenshot_max_width,
+        image_format=screenshot_format,
+        quality=screenshot_quality,
+        grid=screenshot_grid,
+        grid_step=screenshot_grid_step,
+    )
+
+
+@mcp.tool()
+def get_desktop_state() -> str:
+    """Return active window metadata, cursor coordinates, monitor geometry, stop state, and server staleness."""
+    win_raw = json.loads(_hypr_ipc("j/activewindow") or "{}")
+    if not isinstance(win_raw, dict):
+        win_raw = {}
+
+    cursor_x, cursor_y = _read_cursor_pos()
+    monitors = get_monitors()
+    cursor_mon = monitor_at_point(monitors, cursor_x, cursor_y)
+
+    ws = win_raw.get("workspace")
+    ws_name = ws.get("name") if isinstance(ws, dict) else ws
+
+    try:
+        disk_mtime = SERVER_FILE.stat().st_mtime
+    except OSError:
+        disk_mtime = SERVER_LOADED_MTIME
+
+    state = {
+        "active_window": {
+            "title": win_raw.get("title", ""),
+            "class": win_raw.get("class", ""),
+            "initialTitle": win_raw.get("initialTitle", ""),
+            "initialClass": win_raw.get("initialClass", ""),
+            "workspace": ws_name,
+            "monitor": win_raw.get("monitor"),
+            "at": win_raw.get("at"),
+            "size": win_raw.get("size"),
+            "floating": win_raw.get("floating"),
+            "fullscreen": win_raw.get("fullscreen"),
+        },
+        "cursor": {
+            "x": cursor_x,
+            "y": cursor_y,
+            "monitor": cursor_mon,
+        },
+        "monitors": monitors,
+        "agent_stopped": is_stopped(),
+        "status": "halted" if is_stopped() else "armed",
+        "server": {
+            "version": SERVER_VERSION,
+            "pid": os.getpid(),
+            "started_at": SERVER_STARTED_AT,
+            "loaded_mtime": SERVER_LOADED_MTIME,
+            "disk_mtime": disk_mtime,
+            "stale": disk_mtime > SERVER_LOADED_MTIME,
+        },
+    }
+    return json.dumps(state, indent=2)
+
+
+def _normalize_client(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a Hyprland client JSON record."""
+    ws = raw.get("workspace")
+    ws_name = ws.get("name") if isinstance(ws, dict) else ws
+    raw_focus_id = raw.get("focusHistoryID")
+    focus_id = int(raw_focus_id) if raw_focus_id is not None else 999999
+    return {
+        "address": str(raw.get("address", "")),
+        "title": str(raw.get("title", "")),
+        "class": str(raw.get("class", "")),
+        "initialTitle": str(raw.get("initialTitle", "")),
+        "initialClass": str(raw.get("initialClass", "")),
+        "workspace": ws_name,
+        "monitor": raw.get("monitor"),
+        "at": raw.get("at"),
+        "size": raw.get("size"),
+        "floating": bool(raw.get("floating", False)),
+        "fullscreen": raw.get("fullscreen", 0),
+        "focusHistoryID": focus_id,
+        "pid": raw.get("pid"),
+    }
+
+
+def _list_normalized_windows() -> list[dict[str, Any]]:
+    """Query Hyprland clients and sort by most recently focused."""
+    raw_clients = json.loads(_hypr_ipc("j/clients") or "[]")
+    if not isinstance(raw_clients, list):
+        raise RuntimeError("hyprctl clients -j returned unexpected payload")
+    windows = [_normalize_client(c) for c in raw_clients if isinstance(c, dict)]
+    windows.sort(key=lambda w: int(w["focusHistoryID"]))
+    return windows
+
+
+@mcp.tool()
+def list_windows() -> str:
+    """List open Hyprland windows sorted by most recently focused."""
+    windows = _list_normalized_windows()
+    return json.dumps({"windows": windows, "count": len(windows)}, indent=2)
+
+
+@mcp.tool()
+def switch_workspace(workspace: str, monitor: str | None = None) -> str:
+    """Switch Hyprland focus to the given workspace (and optional monitor) via Lua IPC."""
+    if is_stopped():
+        return ABORTED_MSG
+
+    target_ws = str(workspace).strip()
+    if not target_ws:
+        raise ValueError("workspace must not be empty")
+
+    target_mon = monitor.strip() if monitor else ""
+    detail = f"Workspace {target_ws}" + (f" ({target_mon})" if target_mon else "")
+
+    with _active_action("switch_workspace", detail, monitor=target_mon):
+        if is_stopped():
+            return ABORTED_MSG
+        if target_mon:
+            _hypr_dispatch(f"hl.dsp.focus({{ monitor = {_lua_str(target_mon)} }})")
+        _hypr_dispatch(f"hl.dsp.focus({{ workspace = {_lua_str(target_ws)} }})")
+
+    monitors = get_monitors()
+    return json.dumps(
+        {
+            "status": "ok",
+            "workspace": target_ws,
+            "monitor": target_mon or None,
+            "monitors": monitors,
+        },
+        indent=2,
+    )
+
+
+@mcp.tool()
+def focus_window(
+    address: str | None = None,
+    window_class: str | None = None,
+    title: str | None = None,
+) -> str:
+    """Focus an open Hyprland window by address, class substring, or title substring."""
+    if is_stopped():
+        return ABORTED_MSG
+
+    clean_addr = (address or "").strip()
+    clean_class = (window_class or "").strip().lower()
+    clean_title = (title or "").strip().lower()
+    if not (clean_addr or clean_class or clean_title):
+        raise ValueError("Provide at least one of: address, window_class, or title.")
+
+    windows = _list_normalized_windows()
+
+    candidates = windows
+    if clean_addr:
+        norm_addr = clean_addr.removeprefix("address:").lower()
+        candidates = [
+            w for w in candidates
+            if w["address"].removeprefix("address:").lower() == norm_addr
+        ]
+    if clean_class:
+        candidates = [
+            w for w in candidates
+            if clean_class in w["class"].lower() or clean_class in w["initialClass"].lower()
+        ]
+    if clean_title:
+        candidates = [
+            w for w in candidates
+            if clean_title in w["title"].lower() or clean_title in w["initialTitle"].lower()
+        ]
+
+    if not candidates:
+        available = ", ".join(f"{w['class']}:{w['title'][:30]!r}" for w in windows[:8])
+        raise ValueError(
+            f"No matching window found (address={address!r}, window_class={window_class!r}, title={title!r}). "
+            f"Open windows: {available}"
+        )
+
+    target = candidates[0]
+    raw_addr = target["address"].removeprefix("address:")
+    selector = f"address:{raw_addr}"
+
+    with _active_action("focus_window", f"Focus {target['class'] or raw_addr}"):
+        if is_stopped():
+            return ABORTED_MSG
+        _hypr_dispatch(f"hl.dsp.focus({{ window = {_lua_str(selector)} }})")
+
+    return json.dumps({"status": "ok", "focused": target}, indent=2)
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "hyprland-desktop": {
+      "command": "/usr/bin/env",
+      "args": [
+        "bash",
+        "-c",
+        "exec \"$HOME/.config/omarchy/plugins/toastdevv.agent-desktop-control/scripts/run_mcp.sh\""
+      ]
+    }
+  }
+}

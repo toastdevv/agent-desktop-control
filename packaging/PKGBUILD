@@ -1,0 +1,73 @@
+# Maintainer: toastdevv <https://github.com/toastdevv>
+pkgname=agent-desktop-control
+pkgver=1.6.0
+pkgrel=1
+pkgdesc='Hyprland (Wayland) desktop automation MCP server and Omarchy Quattro kill-switch widget'
+arch=('any')
+url='https://github.com/toastdevv/agent-desktop-control'
+license=('MIT')
+depends=(
+  'grim'
+  'ydotool'
+  'tesseract'
+  'tesseract-data-eng'
+  'wl-clipboard'
+  'jq'
+  'python'
+  'bash'
+)
+optdepends=(
+  'wtype: non-ASCII keyboard typing fallback on Wayland'
+  'omarchy: Omarchy Quattro shell bar widget integration'
+)
+install=agent-desktop-control.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+# Run `updpkgsums` when publishing a tagged release tarball.
+sha256sums=('SKIP')
+
+package() {
+  local src_dir="$srcdir/$pkgname-$pkgver"
+  if [[ ! -d $src_dir ]]; then
+    src_dir="$srcdir"
+  fi
+
+  local dest="$pkgdir/usr/share/$pkgname"
+  install -d "$dest/i18n" "$dest/mcp" "$dest/scripts" \
+    "$dest/skills/hyprland-desktop/guides" \
+    "$dest/antigravity/assets"
+
+  install -m 0644 "$src_dir/manifest.json" "$dest/manifest.json"
+  install -m 0644 "$src_dir/Panel.qml" "$dest/Panel.qml"
+  install -m 0644 "$src_dir/StateModel.js" "$dest/StateModel.js"
+  install -m 0644 "$src_dir/README.md" "$dest/README.md"
+  install -m 0644 "$src_dir/LICENSE" "$dest/LICENSE"
+  install -m 0644 "$src_dir/AGENTS.md" "$dest/AGENTS.md"
+  install -m 0644 "$src_dir/i18n/en.json" "$dest/i18n/en.json"
+
+  install -m 0644 "$src_dir/mcp/server.py" "$dest/mcp/server.py"
+  install -m 0644 "$src_dir/mcp/test_server.py" "$dest/mcp/test_server.py"
+  install -m 0644 "$src_dir/mcp/requirements.txt" "$dest/mcp/requirements.txt"
+
+  install -m 0755 "$src_dir/scripts/stop_agent.sh" "$dest/scripts/stop_agent.sh"
+  install -m 0755 "$src_dir/scripts/reset_agent.sh" "$dest/scripts/reset_agent.sh"
+  install -m 0755 "$src_dir/scripts/run_mcp.sh" "$dest/scripts/run_mcp.sh"
+
+  install -m 0644 "$src_dir/skills/hyprland-desktop/SKILL.md" "$dest/skills/hyprland-desktop/SKILL.md"
+  install -m 0644 "$src_dir/skills/hyprland-desktop/guides/_AUTHORING.md" "$dest/skills/hyprland-desktop/guides/_AUTHORING.md"
+
+  install -m 0644 "$src_dir/antigravity/plugin.json" "$dest/antigravity/plugin.json"
+  install -m 0644 "$src_dir/antigravity/mcp_config.json" "$dest/antigravity/mcp_config.json"
+  install -m 0644 "$src_dir/antigravity/assets/logo.svg" "$dest/antigravity/assets/logo.svg"
+
+  install -m 0755 "$src_dir/setup.sh" "$dest/setup.sh"
+  install -m 0755 "$src_dir/uninstall.sh" "$dest/uninstall.sh"
+
+  install -Dm 0644 "$src_dir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  install -d "$pkgdir/usr/bin"
+  cat > "$pkgdir/usr/bin/agent-desktop-control-setup" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/share/agent-desktop-control/setup.sh "$@"
+EOF
+  chmod 0755 "$pkgdir/usr/bin/agent-desktop-control-setup"
+}

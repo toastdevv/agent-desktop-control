@@ -1,0 +1,24 @@
+post_install() {
+  cat <<'EOF'
+==> agent-desktop-control installed to /usr/share/agent-desktop-control
+==> Run per-user setup (creates Python venv, Omarchy widget, MCP config, and keybinds):
+    agent-desktop-control-setup
+==> Ensure the user ydotool daemon is enabled:
+    systemctl --user enable --now ydotool.service
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> agent-desktop-control upgraded.
+==> Re-run per-user setup to refresh widget files, skills, and Python deps:
+    agent-desktop-control-setup --upgrade-venv
+EOF
+}
+
+pre_remove() {
+  cat <<'EOF'
+==> To clean up per-user MCP registration, keybinds, and venv before/after removal:
+    /usr/share/agent-desktop-control/uninstall.sh
+EOF
+}

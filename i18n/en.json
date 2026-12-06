@@ -1,0 +1,20 @@
+{
+  "title": "Desktop Agent",
+  "badge.active": "AGENT",
+  "badge.halted": "HALT",
+  "status.armed": "Armed",
+  "status.active": "Active",
+  "status.halted": "Halted",
+  "section.status": "Status",
+  "section.controls": "Controls",
+  "detail.idle": "Ready for MCP commands",
+  "detail.halted": "Kill-switch engaged",
+  "detail.withMonitor": "%1 (%2)",
+  "setup.missing": "MCP runtime not configured — run setup.sh from the plugin directory.",
+  "shortcuts": "SUPER+Y Stop · SUPER+ALT+Y Reset",
+  "button.stop": "Stop Agent",
+  "button.reset": "Reset & Arm",
+  "tooltip.armed": "Desktop Agent: Armed (left-click panel, right-click stop)",
+  "tooltip.active": "Desktop Agent: Active (left-click panel, right-click stop)",
+  "tooltip.halted": "Desktop Agent: Halted (left-click panel, right-click reset)"
+}

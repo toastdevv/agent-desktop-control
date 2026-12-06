@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "toastdevv.agent-desktop-control",
+  "name": "Agent Desktop Control",
+  "version": "1.6.0",
+  "author": "toastdevv",
+  "license": "MIT",
+  "homepage": "https://github.com/toastdevv/agent-desktop-control",
+  "description": "Live status and kill-switch for the Hyprland desktop MCP agent",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Agent Desktop Control",
+    "description": "Live status and kill-switch for the Hyprland desktop MCP agent",
+    "category": "System",
+    "defaultSection": "centerBegin",
+    "allowMultiple": false
+  }
+}
