@@ -10,9 +10,7 @@ Give AI coding agents OS-level control over your **Hyprland (Wayland)** desktop 
 
 Watch the agent open Omawrite on a clear workspace and type `"Hello from Gemini!"` with smooth cursor motion and typing cadence:
 
-<video src="preview.mp4" controls muted playsinline width="100%"></video>
-
-> If your Markdown viewer does not render inline HTML video, you can [open `preview.mp4` directly](preview.mp4).
+![Agent Desktop Control demo](preview.gif)
 
 ---
 
