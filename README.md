@@ -2,7 +2,7 @@
 
 Give AI coding agents safe, human-like control over your **Hyprland (Wayland)** desktop on **Omarchy Quattro** — backed by an always-visible top-bar indicator and an instant hardware kill-switch. It pairs a Python FastMCP stdio server (`hyprland-desktop`) with a native Omarchy shell bar widget so you can watch what the agent is doing and halt it with a single keystroke or click.
 
-![Agent Desktop Control bar widget states](preview.png)
+![Agent Desktop Control preview](preview.png)
 
 ---
 
