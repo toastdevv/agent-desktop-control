@@ -296,12 +296,86 @@ AGY_CONFIG_DIR="$HOME/.gemini/config"
 STANDALONE_MCP="$AGY_CONFIG_DIR/mcp_config.json"
 STANDALONE_SKILL_DIR="$AGY_CONFIG_DIR/skills/hyprland-desktop"
 AGY_PLUGIN_DIR="$AGY_CONFIG_DIR/plugins/agent-desktop-control"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+USER_GUIDES_DIR="${AGENT_CONTROL_GUIDES_DIR:-$CONFIG_HOME/agent-desktop-control/guides}"
 
 install_skill_tree() {
   local dest_skill_dir="$1"
   mkdir -p "$dest_skill_dir/guides"
   cp "$PLUGIN_DIR/skills/hyprland-desktop/SKILL.md" "$dest_skill_dir/SKILL.md"
   cp "$PLUGIN_DIR/skills/hyprland-desktop/guides/_AUTHORING.md" "$dest_skill_dir/guides/_AUTHORING.md"
+}
+
+migrate_and_bootstrap_user_guides() {
+  mkdir -p "$USER_GUIDES_DIR"
+  local -A pre_existing=()
+  local f=""
+  for f in "$USER_GUIDES_DIR"/*; do
+    [[ -e "$f" ]] || continue
+    pre_existing["$(basename "$f")"]=1
+  done
+
+  local src_dir="" g="" base="" dest=""
+  for src_dir in "$AGY_PLUGIN_DIR/skills/hyprland-desktop/guides" "$STANDALONE_SKILL_DIR/guides"; do
+    [[ -d "$src_dir" ]] || continue
+    for g in "$src_dir"/*; do
+      [[ -e "$g" ]] || continue
+      base="$(basename "$g")"
+      [[ "$base" == "_AUTHORING.md" ]] && continue
+      [[ -n "${pre_existing[$base]+x}" ]] && continue
+      dest="$USER_GUIDES_DIR/$base"
+      if [[ ! -e "$dest" ]]; then
+        cp -a "$g" "$dest"
+        echo "Migrated user guide $base -> $dest"
+      elif [[ "$g" -nt "$dest" ]]; then
+        cp -a "$g" "$dest"
+        echo "Updated migrated guide $base from newer legacy copy -> $dest"
+      fi
+    done
+  done
+
+  if [[ ! -f "$USER_GUIDES_DIR/INDEX.md" ]]; then
+    python3 - "$USER_GUIDES_DIR" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+guides_dir = Path(sys.argv[1])
+rows = []
+for p in sorted(guides_dir.glob("*.md")):
+    if p.name in ("INDEX.md", "_AUTHORING.md"):
+        continue
+    text = p.read_text(encoding="utf-8", errors="replace")
+    title = ""
+    match_expr = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if not title and s.startswith("# "):
+            title = s[2:].strip()
+        m = re.match(r"^-\s*\*\*Match:\*\*\s*(.+)$", s)
+        if m and not match_expr:
+            match_expr = m.group(1).strip()
+        if title and match_expr:
+            break
+    match_cell = match_expr or p.stem
+    covers_cell = title or f"{p.stem} guide"
+    rows.append(f"| [`{p.name}`]({p.name}) | {match_cell} | {covers_cell} |")
+
+lines = [
+    "# Context Guides Index",
+    "",
+    "| Guide | Match (app / domain / window) | Covers |",
+    "|---|---|---|",
+]
+if rows:
+    lines.extend(rows)
+else:
+    lines.append("| *(none yet)* | *(app / domain / window)* | *Add guides as `<slug>.md` in this folder* |")
+lines.append("")
+(guides_dir / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
+PY
+    echo "Created $USER_GUIDES_DIR/INDEX.md."
+  fi
 }
 
 if [[ "$ANTIGRAVITY_MODE" == "standalone" ]]; then
@@ -330,30 +404,21 @@ if [[ "$ANTIGRAVITY_MODE" == "standalone" ]]; then
     echo "$STANDALONE_MCP already up to date."
   fi
 
+  migrate_and_bootstrap_user_guides
   install_skill_tree "$STANDALONE_SKILL_DIR"
-  echo "Installed skill to $STANDALONE_SKILL_DIR (existing guides preserved)."
+  echo "Installed skill to $STANDALONE_SKILL_DIR (user guides live in $USER_GUIDES_DIR)."
 
   if [[ -d "$AGY_PLUGIN_DIR" ]]; then
     echo "Warning: bundled Antigravity plugin also exists at $AGY_PLUGIN_DIR; remove or disable it to avoid duplicate MCP/skill collisions." >&2
   fi
 elif [[ "$ANTIGRAVITY_MODE" == "plugin" ]]; then
+  migrate_and_bootstrap_user_guides
   mkdir -p "$AGY_PLUGIN_DIR/assets" "$AGY_PLUGIN_DIR/skills/hyprland-desktop/guides"
   cp "$PLUGIN_DIR/antigravity/plugin.json" "$AGY_PLUGIN_DIR/plugin.json"
   cp "$PLUGIN_DIR/antigravity/assets/logo.svg" "$AGY_PLUGIN_DIR/assets/logo.svg"
   cp "$PLUGIN_DIR/README.md" "$AGY_PLUGIN_DIR/README.md"
   install_skill_tree "$AGY_PLUGIN_DIR/skills/hyprland-desktop"
-
-  # Migrate any user-created guides from standalone skill dir so nothing is lost
-  if [[ -d "$STANDALONE_SKILL_DIR/guides" ]]; then
-    for g in "$STANDALONE_SKILL_DIR/guides"/*; do
-      [[ -e "$g" ]] || continue
-      base="$(basename "$g")"
-      [[ "$base" == "_AUTHORING.md" ]] && continue
-      if [[ ! -e "$AGY_PLUGIN_DIR/skills/hyprland-desktop/guides/$base" ]]; then
-        cp -a "$g" "$AGY_PLUGIN_DIR/skills/hyprland-desktop/guides/$base"
-      fi
-    done
-  fi
+  echo "Installed bundled Antigravity plugin to $AGY_PLUGIN_DIR (user guides live in $USER_GUIDES_DIR)."
 
   tmp_plugin_mcp="$(mktemp "$AGY_PLUGIN_DIR/mcp_config.json.XXXXXX")"
   jq -n \
@@ -372,7 +437,6 @@ elif [[ "$ANTIGRAVITY_MODE" == "plugin" ]]; then
       }
     }' > "$tmp_plugin_mcp"
   mv -f "$tmp_plugin_mcp" "$AGY_PLUGIN_DIR/mcp_config.json"
-  echo "Installed bundled Antigravity plugin to $AGY_PLUGIN_DIR."
 
   # Remove colliding standalone MCP entry and standalone skill files (preserve user guides)
   if [[ -f "$STANDALONE_MCP" ]] && jq -e '.mcpServers["hyprland-desktop"] != null' "$STANDALONE_MCP" >/dev/null 2>&1; then

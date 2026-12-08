@@ -48,7 +48,7 @@ omarchy plugin add https://github.com/toastdevv/agent-desktop-control.git --enab
 `setup.sh` is interactive by default (or pass `--yes` for non-interactive defaults) and safe to re-run anytime. It:
 1. Checks required system packages and `ydotool.service`.
 2. Creates an isolated Python venv at `~/.local/share/toastdevv.agent-desktop-control/venv` and installs `fastmcp` and `Pillow`.
-3. Configures your AI agent harness (Antigravity standalone MCP + skill, or the bundled Antigravity plugin) while preserving any personal guides in `guides/`.
+3. Configures your AI agent harness (Antigravity standalone MCP + skill, or the bundled Antigravity plugin) while migrating and preserving personal guides in `~/.config/agent-desktop-control/guides/`.
 4. Adds a managed keybind block (`SUPER + Y` and `SUPER + ALT + Y`) to `~/.config/hypr/bindings.lua` and reloads Hyprland (`hyprctl reload` + `hyprctl configerrors`).
 
 ### Useful `setup.sh` Flags
@@ -99,6 +99,7 @@ Runtime state is stored with `0700` permissions in `${XDG_RUNTIME_DIR:-/tmp}/age
 - `AGENT_CONTROL_RUNTIME_DIR`: Override the runtime state directory (defaults to `${XDG_RUNTIME_DIR:-/tmp}/agent-control`).
 - `AGENT_CONTROL_PLUGIN_ID`: Override the Omarchy shell IPC target ID (defaults to `toastdevv.agent-desktop-control`).
 - `AGENT_CONTROL_VENV_DIR`: Override the external virtualenv path (defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/toastdevv.agent-desktop-control/venv`).
+- `AGENT_CONTROL_GUIDES_DIR`: Override the personal context guides directory (defaults to `${XDG_CONFIG_HOME:-$HOME/.config}/agent-desktop-control/guides`).
 
 ---
 
@@ -113,7 +114,7 @@ Runtime state is stored with `0700` permissions in `${XDG_RUNTIME_DIR:-/tmp}/age
    - Installs the runbook to `~/.gemini/config/skills/hyprland-desktop/SKILL.md`.
 2. **Bundled Antigravity plugin mode (`--antigravity-mode=plugin`):**
    - Installs `antigravity/plugin.json`, `antigravity/assets/logo.svg`, resolved `mcp_config.json`, and `skills/hyprland-desktop/` into `~/.gemini/config/plugins/agent-desktop-control/`.
-   - Migrates any existing personal guides and removes colliding standalone entries so you can enable or disable the entire bundle from Antigravity's Customizations page.
+   - Migrates any legacy guides into `~/.config/agent-desktop-control/guides/` and removes colliding standalone entries so you can enable or disable the entire bundle from Antigravity's Customizations page.
 
 After running `setup.sh` (or updating the server), reload `hyprland-desktop` under **Additional Options (`...`) → MCP Servers** in Antigravity if a session is already running.
 
@@ -138,9 +139,9 @@ Point any stdio-compatible MCP client to the external Python venv with `-B` (or 
 }
 ```
 
-### App-Specific Context Guides (`guides/`)
+### App-Specific Context Guides (`~/.config/agent-desktop-control/guides/`)
 
-If you automate recurring apps or sites (e.g. CAD tools, web math forms, editors), you can drop reusable markdown playbooks into `guides/<slug>.md` inside your installed skill directory following [`skills/hyprland-desktop/guides/_AUTHORING.md`](skills/hyprland-desktop/guides/_AUTHORING.md). Re-running `setup.sh` and `uninstall.sh` (without `--purge`) automatically preserves your personal guides.
+If you automate recurring apps or sites (e.g. CAD tools, web math forms, editors), personal playbooks live outside the skill tree at `~/.config/agent-desktop-control/guides/<slug>.md` with an index at `~/.config/agent-desktop-control/guides/INDEX.md` (following [`skills/hyprland-desktop/guides/_AUTHORING.md`](skills/hyprland-desktop/guides/_AUTHORING.md)). Keeping guides in `~/.config/agent-desktop-control/guides/` (overridable via `AGENT_CONTROL_GUIDES_DIR`) means updating `SKILL.md`, switching between standalone and plugin modes, or using other MCP harnesses never overwrites or orphans your guides. Re-running `setup.sh` automatically migrates legacy guides and generates `INDEX.md` if missing, and `uninstall.sh` preserves them unless you pass `--purge`.
 
 ---
 
@@ -186,7 +187,7 @@ omarchy plugin update toastdevv.agent-desktop-control
 omarchy plugin remove toastdevv.agent-desktop-control
 ```
 
-Your custom guides under `guides/` are preserved unless you pass `--purge` to `uninstall.sh`.
+Your custom guides under `~/.config/agent-desktop-control/guides/` are preserved unless you pass `--purge` to `uninstall.sh`.
 
 ---
 

@@ -2214,6 +2214,117 @@ class TestShellScriptsAndPackagingParity(unittest.TestCase):
             actual_params = list(inspect.signature(fn).parameters.keys())
             self.assertEqual(skill_params, actual_params, msg=f"Signature parameter mismatch for {tname}")
 
+    def test_guides_separation_and_setup_uninstall_migration(self) -> None:
+        skill_text = (REPO_ROOT / "skills" / "hyprland-desktop" / "SKILL.md").read_text(encoding="utf-8")
+        authoring_text = (
+            REPO_ROOT / "skills" / "hyprland-desktop" / "guides" / "_AUTHORING.md"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("~/.config/agent-desktop-control/guides/INDEX.md", skill_text)
+        self.assertIn("never edit `SKILL.md`", skill_text)
+        self.assertIn("~/.config/agent-desktop-control/guides/INDEX.md", authoring_text)
+        self.assertIn("never edit `SKILL.md`", authoring_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home_dir = tmp_path / "home"
+            xdg_cfg = tmp_path / "xdg_config"
+            venv_dir = tmp_path / "venv"
+            rt_dir = tmp_path / "rt"
+            (venv_dir / "bin").mkdir(parents=True)
+            fake_py = venv_dir / "bin" / "python"
+            fake_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            req_stamp = venv_dir / ".req_stamp"
+            req_stamp.touch()
+            req_mtime = (REPO_ROOT / "mcp" / "requirements.txt").stat().st_mtime + 10.0
+            os.utime(req_stamp, (req_mtime, req_mtime))
+
+            legacy_standalone_guides = home_dir / ".gemini" / "config" / "skills" / "hyprland-desktop" / "guides"
+            legacy_plugin_guides = (
+                home_dir
+                / ".gemini"
+                / "config"
+                / "plugins"
+                / "agent-desktop-control"
+                / "skills"
+                / "hyprland-desktop"
+                / "guides"
+            )
+            legacy_standalone_guides.mkdir(parents=True)
+            legacy_plugin_guides.mkdir(parents=True)
+
+            old_guide = legacy_standalone_guides / "example-app.md"
+            old_guide.write_text("# Example App\n- **Match:** `old.example`\nOld content\n", encoding="utf-8")
+            os.utime(old_guide, (1700000000, 1700000000))
+
+            new_guide = legacy_plugin_guides / "example-app.md"
+            new_guide.write_text("# Example App\n- **Match:** `new.example`\nNew content\n", encoding="utf-8")
+            os.utime(new_guide, (1750000000, 1750000000))
+
+            env = os.environ.copy()
+            env["HOME"] = str(home_dir)
+            env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            env["AGENT_CONTROL_VENV_DIR"] = str(venv_dir)
+            env["AGENT_CONTROL_RUNTIME_DIR"] = str(rt_dir)
+
+            setup_cmd = [
+                str(REPO_ROOT / "setup.sh"),
+                "--yes",
+                "--antigravity-mode=plugin",
+                "--skip-deps",
+                "--skip-systemd",
+                "--skip-keybinds",
+                "--skip-hyprctl",
+            ]
+            res1 = subprocess.run(setup_cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr or res1.stdout)
+
+            user_guides = xdg_cfg / "agent-desktop-control" / "guides"
+            migrated = user_guides / "example-app.md"
+            index_file = user_guides / "INDEX.md"
+            self.assertTrue(migrated.is_file())
+            self.assertIn("New content", migrated.read_text(encoding="utf-8"))
+            self.assertTrue(index_file.is_file())
+            idx_text = index_file.read_text(encoding="utf-8")
+            self.assertIn("example-app.md", idx_text)
+            self.assertIn("`new.example`", idx_text)
+
+            # Re-running setup.sh must preserve user-customized INDEX.md and guide edits
+            custom_idx = idx_text + "| [`custom.md`](custom.md) | `custom` | User row |\n"
+            index_file.write_text(custom_idx, encoding="utf-8")
+            migrated.write_text("# Example App\nUser edited\n", encoding="utf-8")
+
+            res2 = subprocess.run(setup_cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr or res2.stdout)
+            self.assertEqual(index_file.read_text(encoding="utf-8"), custom_idx)
+            self.assertIn("User edited", migrated.read_text(encoding="utf-8"))
+
+            # Seed an extra legacy guide to verify uninstall rescues it without --purge
+            extra_legacy = legacy_plugin_guides / "rescued.md"
+            extra_legacy.write_text("# Rescued\n", encoding="utf-8")
+
+            uninst_res = subprocess.run(
+                [str(REPO_ROOT / "uninstall.sh"), "--yes", "--skip-hyprctl"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(uninst_res.returncode, 0, msg=uninst_res.stderr or uninst_res.stdout)
+            self.assertFalse((home_dir / ".gemini" / "config" / "plugins" / "agent-desktop-control").exists())
+            self.assertTrue(migrated.is_file())
+            self.assertTrue((user_guides / "rescued.md").is_file())
+
+            # With --purge, user_guides is removed
+            purge_res = subprocess.run(
+                [str(REPO_ROOT / "uninstall.sh"), "--yes", "--purge", "--skip-hyprctl"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(purge_res.returncode, 0, msg=purge_res.stderr or purge_res.stdout)
+            self.assertFalse(user_guides.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

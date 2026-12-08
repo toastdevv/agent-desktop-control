@@ -21,14 +21,14 @@ Usage: $(basename "$0") [options]
 
 Cleanly reverses setup.sh for $PLUGIN_ID:
   - Removes 'hyprland-desktop' from ~/.gemini/config/mcp_config.json (with backup)
-  - Removes installed SKILL.md and _AUTHORING.md (preserves user guides unless --purge)
+  - Removes installed SKILL.md and _AUTHORING.md (preserves user guides in ~/.config/agent-desktop-control/guides/ unless --purge)
   - Removes bundled Antigravity plugin if present (preserves user guides unless --purge)
   - Removes managed keybind block from ~/.config/hypr/bindings.lua
   - Removes external Python venv and runtime state files
 
 Options:
   -y, --yes         Non-interactive confirmation
-      --purge       Also delete user-authored guides in guides/
+      --purge       Also delete user-authored guides in ~/.config/agent-desktop-control/guides/
       --skip-hyprctl  Skip hyprctl reload / configerrors check
   -h, --help        Show this help
 USAGE
@@ -96,6 +96,25 @@ AGY_CONFIG_DIR="$HOME/.gemini/config"
 STANDALONE_MCP="$AGY_CONFIG_DIR/mcp_config.json"
 STANDALONE_SKILL_DIR="$AGY_CONFIG_DIR/skills/hyprland-desktop"
 AGY_PLUGIN_DIR="$AGY_CONFIG_DIR/plugins/agent-desktop-control"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+USER_GUIDES_DIR="${AGENT_CONTROL_GUIDES_DIR:-$CONFIG_HOME/agent-desktop-control/guides}"
+
+rescue_legacy_guides() {
+  local legacy_dir="$1"
+  [[ -d "$legacy_dir" ]] || return 0
+  local g="" base="" dest=""
+  for g in "$legacy_dir"/*; do
+    [[ -e "$g" ]] || continue
+    base="$(basename "$g")"
+    [[ "$base" == "_AUTHORING.md" ]] && continue
+    mkdir -p "$USER_GUIDES_DIR"
+    dest="$USER_GUIDES_DIR/$base"
+    if [[ ! -e "$dest" ]]; then
+      cp -a "$g" "$dest"
+      echo "Preserved legacy guide $base -> $dest"
+    fi
+  done
+}
 
 # 1. Remove standalone MCP entry
 if [[ -f "$STANDALONE_MCP" ]] && command -v jq >/dev/null 2>&1; then
@@ -108,37 +127,40 @@ if [[ -f "$STANDALONE_MCP" ]] && command -v jq >/dev/null 2>&1; then
   fi
 fi
 
-# 2. Remove standalone skill files (preserving user guides unless --purge)
+# 2. Remove standalone skill files (rescuing any legacy guides unless --purge)
 if [[ -d "$STANDALONE_SKILL_DIR" ]]; then
   if (( PURGE )); then
     rm -rf "$STANDALONE_SKILL_DIR"
     echo "Purged $STANDALONE_SKILL_DIR."
   else
+    rescue_legacy_guides "$STANDALONE_SKILL_DIR/guides"
     rm -f "$STANDALONE_SKILL_DIR/SKILL.md" "$STANDALONE_SKILL_DIR/guides/_AUTHORING.md"
     rmdir "$STANDALONE_SKILL_DIR/guides" 2>/dev/null || true
     rmdir "$STANDALONE_SKILL_DIR" 2>/dev/null || true
     if [[ -d "$STANDALONE_SKILL_DIR/guides" ]]; then
-      echo "Preserved user guides in $STANDALONE_SKILL_DIR/guides."
+      echo "Left legacy files in $STANDALONE_SKILL_DIR/guides."
     fi
   fi
 fi
 
-# 3. Remove bundled Antigravity plugin (preserving user guides unless --purge)
+# 3. Remove bundled Antigravity plugin (rescuing any legacy guides unless --purge)
 if [[ -d "$AGY_PLUGIN_DIR" ]]; then
-  if (( ! PURGE )) && [[ -d "$AGY_PLUGIN_DIR/skills/hyprland-desktop/guides" ]]; then
-    for g in "$AGY_PLUGIN_DIR/skills/hyprland-desktop/guides"/*; do
-      [[ -e "$g" ]] || continue
-      base="$(basename "$g")"
-      [[ "$base" == "_AUTHORING.md" ]] && continue
-      mkdir -p "$STANDALONE_SKILL_DIR/guides"
-      if [[ ! -e "$STANDALONE_SKILL_DIR/guides/$base" ]]; then
-        cp -a "$g" "$STANDALONE_SKILL_DIR/guides/$base"
-      fi
-      echo "Preserved user guide $base -> $STANDALONE_SKILL_DIR/guides/$base"
-    done
+  if (( ! PURGE )); then
+    rescue_legacy_guides "$AGY_PLUGIN_DIR/skills/hyprland-desktop/guides"
   fi
   rm -rf "$AGY_PLUGIN_DIR"
   echo "Removed bundled Antigravity plugin at $AGY_PLUGIN_DIR."
+fi
+
+# 3b. Handle user guides directory (~/.config/agent-desktop-control/guides)
+if [[ -d "$USER_GUIDES_DIR" ]]; then
+  if (( PURGE )); then
+    rm -rf "$USER_GUIDES_DIR"
+    rmdir "$(dirname "$USER_GUIDES_DIR")" 2>/dev/null || true
+    echo "Purged user guides in $USER_GUIDES_DIR."
+  else
+    echo "Preserved user guides in $USER_GUIDES_DIR."
+  fi
 fi
 
 # 4. Remove managed Hyprland keybind block

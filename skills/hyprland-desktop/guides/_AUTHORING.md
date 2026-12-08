@@ -1,14 +1,20 @@
-# Guide Authoring Rules (`guides/`)
+# Guide Authoring Rules (`~/.config/agent-desktop-control/guides/`)
 
-Write a guide here when an application, website, or workflow has recurring UI bottlenecks (math editors, canvas widgets, non-obvious shortcuts, async rendering delays, or multi-step forms) that future sessions can solve faster.
+Write a guide when an application, website, or workflow has recurring UI bottlenecks (math editors, canvas widgets, non-obvious shortcuts, async rendering delays, or multi-step forms) that future sessions can solve faster.
 
 ## Where Guides Live & How They Are Indexed
 
-1. Name files by lowercase slug under this directory: `guides/<slug>.md` (examples: `guides/overleaf.md`, `guides/obsidian.md`, `guides/web-homework-platform.md`).
-2. **Update the Context Guides table in [`../SKILL.md`](../SKILL.md) in the same edit** whenever you add, rename, or delete a guide. Keep each row to one scannable line:
+Personal guides are stored outside the skill directory at `~/.config/agent-desktop-control/guides/` (or `$AGENT_CONTROL_GUIDES_DIR` if set) so updating `SKILL.md` never overwrites them and every harness shares the same playbooks:
+
+1. Name files by lowercase slug: `~/.config/agent-desktop-control/guides/<slug>.md` (examples: `overleaf.md`, `obsidian.md`, `web-homework-platform.md`).
+2. **Update `~/.config/agent-desktop-control/guides/INDEX.md` in the same edit** whenever you add, rename, or delete a guide — **never edit `SKILL.md`**. Keep each row to one scannable line:
 
    ```markdown
-   | [`guides/<slug>.md`](guides/<slug>.md) | `<window class / domain / app name>` | <1-line summary of recipes & gotchas> |
+   # Context Guides Index
+
+   | Guide | Match (app / domain / window) | Covers |
+   |---|---|---|
+   | [`<slug>.md`](<slug>.md) | `<window class / domain / app name>` | <1-line summary of recipes & gotchas> |
    ```
 
 ## Hard Rules
@@ -20,7 +26,7 @@ Write a guide here when an application, website, or workflow has recurring UI bo
   2. OCR anchors (`find_text` or `run_actions` `{"action": "click_text", ...}`) scoped to a pane `region`.
   3. Reusable `run_actions` macro patterns with placeholders (e.g. `<numerator>`, `<answer>`).
   4. Relative pane ratios or `screenshot(grid=True, region=...)` only when no shortcut or OCR anchor exists.
-- **No duplication:** Never repeat general MCP mechanics already in `../SKILL.md` (coordinate math, kill-switch rules, `ydotool` details). Document only what is specific to this app/site.
+- **No duplication:** Never repeat general MCP mechanics already in `SKILL.md` (coordinate math, kill-switch rules, `ydotool` details). Document only what is specific to this app/site.
 - **Update in place, prune sediment:** When an existing guide has stale steps or newly discovered shortcuts, edit or delete the outdated lines directly rather than appending contradictory notes at the bottom.
 
 ## Guide Template
@@ -53,5 +59,5 @@ Write a guide here when an application, website, or workflow has recurring UI bo
 ## Gotchas & Timing
 
 - **Input quirks:** Note special editors (rich text, math boxes, canvas) and whether `type`, `paste`, or toolbar buttons work best.
-- **Async delays:** Recommended `after_ms` / `screenshot_after_ms` values after submits or transitions, and how to confirm completion without double-submitting.
+- **Async delays:** Recommended `wait_for(...)` queries or `after_ms` / `screenshot_after_ms` values after submits or transitions, and how to confirm completion without double-submitting.
 ```

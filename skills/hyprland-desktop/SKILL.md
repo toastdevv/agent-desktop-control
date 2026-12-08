@@ -14,13 +14,10 @@ Use the `hyprland-desktop` MCP tools directly (registered as `hyprland-desktop`,
 
 ## 0. Context Guides (Check First)
 
-Before starting multi-step work in an app or website, scan `guides/` (ignoring `_AUTHORING.md`) for any locally added app/site guides and match against the table below if populated:
+Personal app/site guides live outside the installed skill directory at `~/.config/agent-desktop-control/guides/` (overridable via `$AGENT_CONTROL_GUIDES_DIR`) so updating `SKILL.md` never overwrites your guides:
 
-| Guide | Match (app / domain / window) | Covers |
-|---|---|---|
-| *(none bundled by default)* | *(add local guides under `guides/<slug>.md`)* | *App-specific shortcuts, OCR anchors, and timing gotchas* |
-
-- **Creating or updating a guide:** Read and follow [`guides/_AUTHORING.md`](guides/_AUTHORING.md), and keep the table above in sync.
+- **Before starting multi-step work in an app or website:** Read `~/.config/agent-desktop-control/guides/INDEX.md` (if present) or list `~/.config/agent-desktop-control/guides/` to find a matching `<slug>.md`.
+- **Creating or updating a guide:** Read and follow [`guides/_AUTHORING.md`](guides/_AUTHORING.md), write to `~/.config/agent-desktop-control/guides/<slug>.md`, and update `~/.config/agent-desktop-control/guides/INDEX.md` — **never edit `SKILL.md`**.
 
 ## 1. Inspecting State, Windows, and Switching Workspaces
 - **Check state & staleness first:** Call `get_desktop_state` to inspect active window, cursor position, monitor layout, and `server.stale`. If `server.stale` is `true`, ask the user to reload `hyprland-desktop` in MCP Servers before relying on new tool schemas.
