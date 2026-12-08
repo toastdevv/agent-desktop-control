@@ -6,6 +6,16 @@ Give AI coding agents safe, human-like control over your **Hyprland (Wayland)** 
 
 ---
 
+## Preview
+
+Watch the agent open Omawrite on a clear workspace and type `"Hello from Gemini!"` with smooth human-like cursor motion and typing cadence:
+
+<video src="preview.mp4" controls muted playsinline width="100%"></video>
+
+> If your Markdown viewer does not render inline HTML video, you can [open `preview.mp4` directly](preview.mp4).
+
+---
+
 ## Why Use It?
 
 - **Instant Hardware Kill-Switch (`SUPER + Y`):** Bound with `{ locked = true }` so it works even when your screen is locked. Engaging the kill-switch creates a runtime lockfile, terminates active `ydotool`/`wtype` input processes, guarantees mouse button release on drags, and aborts any running MCP input call with `ABORTED_BY_USER`.
