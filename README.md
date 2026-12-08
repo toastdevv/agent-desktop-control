@@ -144,14 +144,14 @@ If you automate recurring apps or sites (e.g. CAD tools, web math forms, editors
 
 ---
 
-## Available MCP Tools (`v1.6.0`)
+## Available MCP Tools (`v1.7.0`)
 
 | Category | Tools | What They Do |
 |---|---|---|
-| **Inspection & Capture** | `get_desktop_state`, `list_windows`, `screenshot`, `find_text` | Read active window/monitors/staleness, list windows by focus history, capture monitors/regions/inactive workspaces (`grim -T`) with optional `grid=True`, and locate UI text via OCR |
+| **Inspection & Capture** | `get_desktop_state`, `list_windows`, `screenshot`, `find_text`, `wait_for` | Read active window/monitors/staleness, list windows by focus history, capture monitors/regions/inactive workspaces (`grim -T`, `webp`/`jpeg`/`png`, `lean` preset, 100px/50px grid), locate UI text via OCR (`near`, `below_text`, `above_text`, contrast hints), and poll locally for text, pixel change, or UI settle |
 | **Window Navigation** | `switch_workspace`, `focus_window` | Focus monitors, workspaces, or windows by address/class/title via Hyprland Lua dispatch |
-| **Pointer & Keyboard** | `move_and_click`, `drag`, `scroll`, `click_and_type`, `type_text`, `paste_text`, `press_key`, `hotkey` | Smooth Bezier cursor motion, safe `try/finally` drag release, uinput typing, smart terminal/GUI clipboard paste, and evdev/Hyprland key chords |
-| **Batch Macros** | `run_actions` | Chain `click`, `click_text`, `drag`, `type`, `paste`, `key`, `hotkey`, `scroll`, `sleep`, `switch_workspace`, and `focus_window` in one MCP turn with optional verification screenshot |
+| **Pointer & Keyboard** | `move_and_click`, `drag`, `scroll`, `scroll_and_capture`, `click_and_type`, `type_text`, `paste_text`, `press_key`, `hotkey` | Smooth Bezier cursor motion, safe `try/finally` drag release, targeted/deterministic scroll & multi-frame scroll capture, uinput typing, smart terminal/GUI clipboard paste, and evdev/Hyprland key chords |
+| **Batch Macros** | `run_actions` | Chain `click`, `click_text`, `drag`, `type`, `paste`, `key`, `hotkey`, `scroll`, `sleep`, `wait_for`, `switch_workspace`, and `focus_window` in one MCP turn with optional verification screenshot and `restore_workspace=True` |
 
 ---
 

@@ -111,8 +111,10 @@ ALL_TOOL_NAMES = [
     "run_actions",
     "screenshot",
     "scroll",
+    "scroll_and_capture",
     "switch_workspace",
     "type_text",
+    "wait_for",
 ]
 
 
@@ -200,6 +202,7 @@ class TestPhysicsAndKeyHelpers(unittest.TestCase):
             self.assertTrue(all(c > 0 for c in chunks))
             if amount >= 3:
                 self.assertGreaterEqual(len(chunks), 2)
+            self.assertEqual(server.plan_scroll_chunks(amount, cadence="minimal"), [amount])
 
         self.assertEqual(server.normalize_modifiers("Ctrl + Shift"), "CTRL SHIFT")
         self.assertEqual(server.normalize_modifiers("super,alt"), "SUPER ALT")
@@ -474,6 +477,8 @@ class TestToolsWithMocks(unittest.TestCase):
             self.assertEqual(server.press_key("Home"), "ABORTED_BY_USER")
             self.assertEqual(server.hotkey("SUPER", "K"), "ABORTED_BY_USER")
             self.assertEqual(server.scroll("down", 5), "ABORTED_BY_USER")
+            self.assertEqual(server.scroll_and_capture("down", 5, steps=2), "ABORTED_BY_USER")
+            self.assertEqual(server.wait_for(mode="stable"), "ABORTED_BY_USER")
             self.assertEqual(server.click_and_type(100, 200, "hi"), "ABORTED_BY_USER")
             self.assertEqual(server.switch_workspace("1"), "ABORTED_BY_USER")
             self.assertEqual(server.focus_window(window_class="brave"), "ABORTED_BY_USER")
@@ -850,12 +855,55 @@ class TestToolsWithMocks(unittest.TestCase):
         self.assertEqual(meta["image_format"], "jpeg")
         self.assertTrue(meta["grid"])
         self.assertEqual(meta["grid_step"], 100)
+        self.assertEqual(meta["grid_substep"], 50)
+        self.assertGreater(meta["file_size_bytes"], 0)
+        self.assertEqual(meta["file_size_bytes"], len(img_obj.data))
 
         with Image.open(io.BytesIO(img_obj.data)) as out_img:
             self.assertEqual(out_img.format, "JPEG")
             self.assertEqual(out_img.size, (800, 600))
-            # Grid line at x=200 global -> ix=100 should alter pixels from plain (24, 32, 48)
+            # Major grid line at x=200 global -> ix=100, and 50px subgrid line at x=150 global -> ix=50
             self.assertNotEqual(out_img.getpixel((100, 300)), (24, 32, 48))
+            self.assertNotEqual(out_img.getpixel((50, 300)), (24, 32, 48))
+
+    def test_screenshot_webp_and_presets(self) -> None:
+        raw_png = _make_png(2560, 1440)
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            img_lean, meta_lean_s = server.screenshot(preset="lean")
+            meta_lean = json.loads(meta_lean_s)
+            self.assertEqual(meta_lean["preset"], "lean")
+            self.assertEqual(meta_lean["image_format"], "webp")
+            self.assertEqual(meta_lean["image_width"], 1024)
+            self.assertEqual(meta_lean["file_size_bytes"], len(img_lean.data))
+            with Image.open(io.BytesIO(img_lean.data)) as im:
+                self.assertEqual(im.format, "WEBP")
+
+            img_detail, meta_detail_s = server.screenshot(preset="detail")
+            meta_detail = json.loads(meta_detail_s)
+            self.assertEqual(meta_detail["image_format"], "jpeg")
+            self.assertEqual(meta_detail["image_width"], 1600)
+            _ = img_detail
+
+            img_lossless, meta_lossless_s = server.screenshot(preset="lossless")
+            meta_lossless = json.loads(meta_lossless_s)
+            self.assertEqual(meta_lossless["image_format"], "png")
+            self.assertEqual(meta_lossless["image_width"], 2560)
+            _ = img_lossless
+
+            with self.assertRaises(ValueError):
+                server.screenshot(preset="ultra")
+            with self.assertRaises(ValueError):
+                server.screenshot(image_format="bmp")
 
     def test_find_text_with_real_tesseract_and_synthetic_image(self) -> None:
         from PIL import ImageDraw, ImageFont
@@ -1302,6 +1350,452 @@ class TestToolsWithMocks(unittest.TestCase):
 
         _ = win_single_png
 
+    def test_find_text_spatial_filters_and_contrast_hints(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        img = Image.new("RGB", (800, 420), "white")
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.load_default(size=32)
+        draw.text((40, 30), "Section B", fill="black", font=font)
+        draw.text((40, 100), "Submit", fill="black", font=font)
+        draw.text((40, 180), "Section C", fill="black", font=font)
+        draw.text((40, 260), "Submit", fill="black", font=font)
+        draw.text((520, 260), "Submit", fill="black", font=font)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        synthetic_png = buf.getvalue()
+
+        disabled_img = Image.new("RGB", (400, 120), (235, 235, 235))
+        ImageDraw.Draw(disabled_img).text((40, 40), "Submit", fill=(175, 175, 175), font=font)
+        dis_buf = io.BytesIO()
+        disabled_img.save(dis_buf, format="PNG")
+        disabled_png = dis_buf.getvalue()
+
+        real_run = server._run_cmd
+        active_png = {"bytes": synthetic_png}
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=active_png["bytes"], stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            all_res = json.loads(server.find_text("Submit", region=[100, 100, 800, 420]))
+            below_c = json.loads(
+                server.find_text("Submit", region=[100, 100, 800, 420], below_text="Section C")
+            )
+            above_c = json.loads(
+                server.find_text("Submit", region=[100, 100, 800, 420], above_text="Section C")
+            )
+            near_right = json.loads(
+                server.find_text("Submit", region=[100, 100, 800, 420], near=[660, 370])
+            )
+            missing_anchor = json.loads(
+                server.find_text("Submit", region=[100, 100, 800, 420], below_text="Section Z")
+            )
+            active_png["bytes"] = disabled_png
+            disabled_res = json.loads(server.find_text("Submit", region=[100, 100, 400, 120]))
+
+        self.assertEqual(all_res["count"], 3)
+        self.assertEqual(below_c["count"], 2)
+        self.assertTrue(all(not m["likely_disabled"] and m["contrast"] >= 200 for m in below_c["matches"]))
+
+        # above_text="Section C" only keeps the Submit above Section C
+        self.assertEqual(above_c["count"], 1)
+        self.assertLess(above_c["matches"][0]["y"], 100 + 180)
+
+        # near=[660, 370] puts the right-side Submit first
+        self.assertGreater(near_right["matches"][0]["x"], 500)
+        self.assertIn("distance", near_right["matches"][0])
+
+        # Missing anchor returns 0 matches and records anchor_missing
+        self.assertEqual(missing_anchor["count"], 0)
+        self.assertEqual(missing_anchor["anchor_missing"], "below_text")
+
+        # Low-contrast gray-on-light-gray Submit is flagged likely_disabled=True
+        self.assertEqual(disabled_res["count"], 1)
+        self.assertTrue(disabled_res["matches"][0]["likely_disabled"])
+        self.assertLess(disabled_res["matches"][0]["contrast"], 75)
+
+    def test_scroll_positioning_and_minimal_cadence(self) -> None:
+        cmds: list[list[str]] = []
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            cmds.append(args)
+            if args[:3] == ["hyprctl", "cursorpos", "-j"]:
+                return SimpleNamespace(stdout='{"x": 100, "y": 100}', stderr="", returncode=0)
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            res = json.loads(server.scroll("down", 6, x=1500, y=300, cadence="minimal"))
+            with self.assertRaises(ValueError):
+                server.scroll("down", 3, x=1500)
+
+        self.assertEqual(res["chunks"], [6])
+        self.assertEqual(res["cadence"], "minimal")
+        self.assertEqual(res["position"], {"x": 1500, "y": 300})
+        move_cmds = [c for c in cmds if c[:2] == ["hyprctl", "dispatch"] and "cursor.move" in c[2]]
+        self.assertGreaterEqual(len(move_cmds), 1)
+        self.assertIn("1500", move_cmds[-1][2])
+        self.assertIn("300", move_cmds[-1][2])
+        self.assertFalse(any(c[:2] == ["ydotool", "click"] for c in cmds))
+        wheel_cmds = [c for c in cmds if c[:3] == ["ydotool", "mousemove", "--wheel"]]
+        self.assertEqual(wheel_cmds, [["ydotool", "mousemove", "--wheel", "--", "0", "-6"]])
+
+    def test_scroll_and_capture_multi_stitched_early_stop_and_abort(self) -> None:
+        from PIL import ImageDraw
+
+        def _panel(color: tuple[int, int, int], box_y: int) -> bytes:
+            im = Image.new("RGB", (600, 400), color)
+            ImageDraw.Draw(im).rectangle([40, box_y, 560, box_y + 80], fill=(240, 240, 240))
+            b = io.BytesIO()
+            im.save(b, format="PNG")
+            return b.getvalue()
+
+        frame_seq = [
+            _panel((20, 40, 80), 40),
+            _panel((20, 40, 80), 160),
+            _panel((20, 40, 80), 280),
+            _panel((20, 40, 80), 280),  # identical to previous -> triggers stop_when_unchanged
+        ]
+        idx_ref = {"i": 0}
+        wheel_cmds: list[list[str]] = []
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "cursorpos", "-j"]:
+                return SimpleNamespace(stdout='{"x": 50, "y": 50}', stderr="", returncode=0)
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                pos = min(idx_ref["i"], len(frame_seq) - 1)
+                idx_ref["i"] += 1
+                return SimpleNamespace(stdout=frame_seq[pos], stderr=b"", returncode=0)
+            if args[:3] == ["ydotool", "mousemove", "--wheel"]:
+                wheel_cmds.append(args)
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            out = server.scroll_and_capture(
+                direction="down",
+                amount=4,
+                steps=5,
+                x=400,
+                y=300,
+                return_to_start=True,
+                stitch=False,
+                preset="lean",
+            )
+
+        self.assertIsInstance(out, list)
+        *imgs, summary_s = out
+        summary = json.loads(summary_s)
+        self.assertEqual(len(imgs), 3)
+        self.assertEqual(summary["frames_captured"], 3)
+        self.assertTrue(summary["stopped_early"])
+        self.assertEqual(summary["scrolls_executed"], 3)
+        self.assertTrue(summary["returned_to_start"])
+        self.assertEqual(
+            wheel_cmds,
+            [
+                ["ydotool", "mousemove", "--wheel", "--", "0", "-4"],
+                ["ydotool", "mousemove", "--wheel", "--", "0", "-4"],
+                ["ydotool", "mousemove", "--wheel", "--", "0", "-4"],
+                ["ydotool", "mousemove", "--wheel", "--", "0", "4"],
+                ["ydotool", "mousemove", "--wheel", "--", "0", "4"],
+                ["ydotool", "mousemove", "--wheel", "--", "0", "4"],
+            ],
+        )
+
+        # Stitched mode with grid
+        idx_ref["i"] = 0
+        wheel_cmds.clear()
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            stitched_out = server.scroll_and_capture(
+                direction="down",
+                amount=4,
+                steps=2,
+                stitch=True,
+                grid=True,
+                image_format="webp",
+            )
+        self.assertEqual(len(stitched_out), 2)
+        stitched_img, stitched_meta_s = stitched_out
+        stitched_meta = json.loads(stitched_meta_s)
+        self.assertTrue(stitched_meta["stitched"])
+        self.assertEqual(stitched_meta["frames_captured"], 3)
+        self.assertEqual(stitched_meta["image_format"], "webp")
+        with Image.open(io.BytesIO(stitched_img.data)) as composite:
+            self.assertEqual(composite.format, "WEBP")
+            self.assertEqual(composite.height, 3 * (400 + 22))
+
+        # Mid-loop kill-switch abort
+        def abort_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=frame_seq[0], stderr=b"", returncode=0)
+            if args[:3] == ["ydotool", "mousemove", "--wheel"]:
+                self.stop_file.touch()
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with mock.patch.object(server, "_run_cmd", side_effect=abort_run):
+            aborted = server.scroll_and_capture(steps=3)
+        self.assertEqual(aborted, "ABORTED_BY_USER")
+
+    def test_wait_for_modes_timeout_and_abort(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        def _text_png(label: str) -> bytes:
+            im = Image.new("RGB", (500, 160), "white")
+            ImageDraw.Draw(im).text((40, 50), label, fill="black", font=ImageFont.load_default(size=32))
+            b = io.BytesIO()
+            im.save(b, format="PNG")
+            return b.getvalue()
+
+        loading_png = _text_png("Loading")
+        correct_png = _text_png("Correct")
+        solid_a = _make_png(400, 300)
+        solid_b_im = Image.new("RGB", (400, 300), (220, 220, 220))
+        b_buf = io.BytesIO()
+        solid_b_im.save(b_buf, format="PNG")
+        solid_b = b_buf.getvalue()
+
+        real_run = server._run_cmd
+        frames: list[bytes] = []
+        poll_idx = {"i": 0}
+        clock = {"t": 0.0}
+
+        def fake_monotonic() -> float:
+            clock["t"] += 0.25
+            return clock["t"]
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                pos = min(poll_idx["i"], len(frames) - 1)
+                poll_idx["i"] += 1
+                return SimpleNamespace(stdout=frames[pos], stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        # 1) mode="text" with any_of: skips duplicate OCR on identical frame, succeeds on frame 3
+        frames = [loading_png, loading_png, correct_png]
+        poll_idx["i"] = 0
+        clock["t"] = 0.0
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            res_text = json.loads(
+                server.wait_for(any_of=["Correct", "Incorrect"], timeout_ms=5000, poll_ms=200)
+            )
+        self.assertEqual(res_text["status"], "ok")
+        self.assertEqual(res_text["mode"], "text")
+        self.assertTrue(res_text["matched"])
+        self.assertEqual(res_text["polls"], 3)
+        self.assertEqual(res_text["ocr_runs"], 2)
+        self.assertEqual(res_text["matched_query"], "Correct")
+
+        # 2) mode="text" with gone=True: succeeds once Loading disappears
+        frames = [loading_png, correct_png]
+        poll_idx["i"] = 0
+        clock["t"] = 0.0
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            res_gone = json.loads(
+                server.wait_for(text="Loading", gone=True, timeout_ms=5000, poll_ms=200)
+            )
+        self.assertEqual(res_gone["status"], "ok")
+        self.assertTrue(res_gone["gone"])
+        self.assertEqual(res_gone["polls"], 2)
+
+        # 3) mode="change" and mode="change_then_stable"
+        frames = [solid_a, solid_b, solid_b, solid_b]
+        poll_idx["i"] = 0
+        clock["t"] = 0.0
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            res_change = json.loads(server.wait_for(mode="change", timeout_ms=5000, poll_ms=200))
+        self.assertEqual(res_change["status"], "ok")
+        self.assertEqual(res_change["polls"], 2)
+
+        poll_idx["i"] = 0
+        clock["t"] = 0.0
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            res_cts = json.loads(
+                server.wait_for(mode="change_then_stable", timeout_ms=5000, poll_ms=200, stable_ms=200)
+            )
+        self.assertEqual(res_cts["status"], "ok")
+        self.assertTrue(res_cts["saw_change"])
+
+        # 4) Timeout with return_screenshot=True returns status="timeout" + image (does not raise)
+        frames = [solid_a]
+        poll_idx["i"] = 0
+        clock["t"] = 0.0
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            timeout_out = server.wait_for(
+                mode="change",
+                timeout_ms=600,
+                poll_ms=200,
+                return_screenshot=True,
+                screenshot_preset="lean",
+            )
+        self.assertIsInstance(timeout_out, list)
+        t_img, t_json = timeout_out
+        t_meta = json.loads(t_json)
+        self.assertEqual(t_meta["status"], "timeout")
+        self.assertFalse(t_meta["matched"])
+        self.assertEqual(t_meta["screenshot"]["image_format"], "webp")
+        _ = t_img
+
+        # 5) Mid-poll kill-switch abort
+        frames = [solid_a, solid_a]
+        poll_idx["i"] = 0
+
+        def abort_sleep(_sec: float) -> bool:
+            self.stop_file.touch()
+            return True
+
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server, "_interruptible_sleep", side_effect=abort_sleep),
+        ):
+            self.assertEqual(server.wait_for(mode="change", timeout_ms=3000), "ABORTED_BY_USER")
+
+    def test_run_actions_wait_for_spatial_scroll_and_restore_workspace(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        ocr_img = Image.new("RGB", (600, 260), "white")
+        draw = ImageDraw.Draw(ocr_img)
+        font = ImageFont.load_default(size=32)
+        draw.text((40, 30), "Section C", fill="black", font=font)
+        draw.text((40, 140), "Submit", fill="black", font=font)
+        ocr_buf = io.BytesIO()
+        ocr_img.save(ocr_buf, format="PNG")
+        ocr_png = ocr_buf.getvalue()
+
+        real_run = server._run_cmd
+        events: list[str] = []
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "cursorpos", "-j"]:
+                return SimpleNamespace(stdout='{"x": 100, "y": 100}', stderr="", returncode=0)
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[:3] == ["hyprctl", "activewindow", "-j"]:
+                return SimpleNamespace(stdout='{"class": "brave-origin"}', stderr="", returncode=0)
+            if args[:2] == ["hyprctl", "dispatch"]:
+                events.append(f"dispatch:{args[2]}")
+                return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+            if args[0] == "grim":
+                events.append("grim")
+                return SimpleNamespace(stdout=ocr_png, stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            if args[0] == "ydotool":
+                events.append(f"ydotool:{' '.join(args[1:])}")
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            out = server.run_actions(
+                steps=[
+                    {"action": "switch_workspace", "workspace": "1", "monitor": "eDP-1"},
+                    {"action": "scroll", "direction": "down", "amount": 4, "x": 1500, "y": 300},
+                    {"action": "click_text", "query": "Submit", "below_text": "Section C"},
+                    {"action": "wait_for", "text": "Submit", "timeout_ms": 1000, "fail_on_timeout": True},
+                ],
+                default_cadence="minimal",
+                screenshot_after_ms=10,
+                screenshot_preset="lean",
+                restore_workspace=True,
+            )
+
+        self.assertIsInstance(out, list)
+        ss_img, summary_s = out
+        summary = json.loads(summary_s)
+        self.assertEqual(summary["steps_executed"], 4)
+        self.assertEqual(summary["workspace_restored"], {"monitor": "HDMI-A-1", "workspace": "2"})
+        self.assertEqual(summary["screenshot"]["image_format"], "webp")
+        self.assertEqual(summary["results"][1]["result"]["chunks"], [4])
+        self.assertIn("matched", summary["results"][2]["result"])
+        _ = ss_img
+
+        # Post-action screenshot (last grim) MUST occur before restoring original HDMI-A-1 / workspace 2
+        last_grim_idx = max(i for i, e in enumerate(events) if e == "grim")
+        restore_ws_idx = events.index('dispatch:hl.dsp.focus({ workspace = "2" })')
+        self.assertLess(last_grim_idx, restore_ws_idx)
+
+        # Workspace restore also fires on step error (e.g. wait_for fail_on_timeout)
+        events.clear()
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            with self.assertRaises(RuntimeError):
+                server.run_actions(
+                    steps=[
+                        {"action": "switch_workspace", "workspace": "1"},
+                        {"action": "wait_for", "text": "NeverAppears", "timeout_ms": 0, "fail_on_timeout": True},
+                    ],
+                    restore_workspace=True,
+                )
+        self.assertIn('dispatch:hl.dsp.focus({ workspace = "2" })', events)
+
+        # Workspace restore MUST NOT fire when aborted by kill-switch
+        events.clear()
+
+        def abort_on_switch(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[:2] == ["hyprctl", "dispatch"]:
+                events.append(f"dispatch:{args[2]}")
+                self.stop_file.touch()
+                return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with mock.patch.object(server, "_run_cmd", side_effect=abort_on_switch):
+            aborted = server.run_actions(
+                steps=[
+                    {"action": "switch_workspace", "workspace": "1"},
+                    {"action": "click", "x": 100, "y": 100},
+                ],
+                restore_workspace=True,
+            )
+        self.assertEqual(aborted, "ABORTED_BY_USER")
+        self.assertNotIn('dispatch:hl.dsp.focus({ workspace = "2" })', events)
+
 
 class TestFastMCPRegistrationAndStdio(unittest.TestCase):
     def test_in_memory_tool_list(self) -> None:
@@ -1354,6 +1848,35 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                         msg=f"Unexpected content types for {tool_name}",
                     )
                     self.assertEqual(res.content[0].mime_type, "image/jpeg")
+
+                # New v1.7.0 dual-return and multi-image tools
+                r_lean = await client.call_tool("screenshot", {"preset": "lean"})
+                self.assertEqual([type(c).__name__ for c in r_lean.content], ["ImageContent", "TextContent"])
+                self.assertEqual(r_lean.content[0].mime_type, "image/webp")
+
+                r_wf_text = await client.call_tool("wait_for", {"mode": "stable", "stable_ms": 0, "return_screenshot": False})
+                self.assertEqual([type(c).__name__ for c in r_wf_text.content], ["TextContent"])
+
+                r_wf_img = await client.call_tool("wait_for", {"mode": "stable", "stable_ms": 0, "return_screenshot": True})
+                self.assertEqual([type(c).__name__ for c in r_wf_img.content], ["ImageContent", "TextContent"])
+                self.assertEqual(r_wf_img.content[0].mime_type, "image/jpeg")
+
+                r_sc_multi = await client.call_tool(
+                    "scroll_and_capture",
+                    {"direction": "down", "amount": 2, "steps": 2, "stop_when_unchanged": False, "image_format": "webp"},
+                )
+                self.assertEqual(
+                    [type(c).__name__ for c in r_sc_multi.content],
+                    ["ImageContent", "ImageContent", "ImageContent", "TextContent"],
+                )
+                self.assertEqual(r_sc_multi.content[0].mime_type, "image/webp")
+
+                r_sc_stitch = await client.call_tool(
+                    "scroll_and_capture",
+                    {"direction": "down", "amount": 2, "steps": 1, "stitch": True, "preset": "lean"},
+                )
+                self.assertEqual([type(c).__name__ for c in r_sc_stitch.content], ["ImageContent", "TextContent"])
+                self.assertEqual(r_sc_stitch.content[0].mime_type, "image/webp")
 
         with tempfile.TemporaryDirectory() as tmp:
             stop_f = Path(tmp) / "stop"

@@ -21,9 +21,9 @@ from typing import Any, Callable, Iterator
 
 from fastmcp import FastMCP
 from fastmcp.utilities.types import Image as FastMCPImage
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.7.0"
 SERVER_FILE = Path(__file__).resolve()
 SERVER_STARTED_AT = int(time.time())
 SERVER_LOADED_MTIME = SERVER_FILE.stat().st_mtime
@@ -255,10 +255,13 @@ mcp = FastMCP(
         "OS-level control for Hyprland (Wayland) on Omarchy Quattro. "
         "Check get_desktop_state().server.stale if schemas look outdated, and use "
         "switch_workspace/focus_window/list_windows for navigation. "
-        "Prefer run_actions to batch multi-step click/drag/type/key/scroll sequences into one turn, "
-        "find_text or click_text to locate buttons by OCR without pixel math, "
-        "screenshot(region=..., grid=True) (JPEG default when downscaling) to shrink context and read coordinates, "
-        "fast=True or cadence='minimal' for routine clicks/bursts, and stop immediately on ABORTED_BY_USER."
+        "Prefer run_actions (with optional restore_workspace=True) to batch multi-step "
+        "click/drag/type/key/scroll/wait_for sequences into one turn, "
+        "wait_for to poll locally for text, pixel change, or UI settle instead of fixed sleeps, "
+        "scroll_and_capture to inspect tall panes in one call, "
+        "find_text or click_text (with region/near/below_text/above_text) to locate targets by OCR, "
+        "screenshot(region=..., grid=True, preset='lean') (webp/jpeg) to shrink payloads and read 100px/50px coordinates, "
+        "fast=True or cadence='minimal' for routine bursts, and stop immediately on ABORTED_BY_USER."
     ),
 )
 
@@ -997,10 +1000,13 @@ def generate_bezier_path(
     return path
 
 
-def plan_scroll_chunks(amount: int) -> list[int]:
-    """Split a positive scroll amount into uneven, human-like increments."""
+def plan_scroll_chunks(amount: int, cadence: str = "human") -> list[int]:
+    """Split a positive scroll amount into increments ('minimal' uses one deterministic chunk)."""
     if amount <= 0:
         raise ValueError("amount must be a positive integer")
+    mode = resolve_cadence(cadence)
+    if mode == "minimal":
+        return [amount]
     if amount <= 2:
         return [amount]
 
@@ -1091,8 +1097,9 @@ def draw_coordinate_grid(
     logical_width: float,
     logical_height: float,
     grid_step: int = 100,
+    subgrid: bool = True,
 ) -> Image.Image:
-    """Draw a subtle labeled global-coordinate grid onto an image."""
+    """Draw a subtle labeled global-coordinate grid (with unlabeled half-step subgrid) onto an image."""
     step = max(25, int(grid_step))
     w, h = img.size
     if w <= 0 or h <= 0 or logical_width <= 0 or logical_height <= 0:
@@ -1107,11 +1114,33 @@ def draw_coordinate_grid(
     font = ImageFont.load_default(size=11)
 
     line_color = (255, 80, 80, 95)
+    sub_line_color = (255, 140, 140, 42)
     pill_color = (0, 0, 0, 180)
     text_color = (255, 240, 120, 245)
 
     first_gx = math.ceil(origin_x / step) * step
     last_gx = int(origin_x + logical_width)
+    first_gy = math.ceil(origin_y / step) * step
+    last_gy = int(origin_y + logical_height)
+
+    if subgrid and step >= 50:
+        sub_step = step / 2.0
+        sgx = first_gx - sub_step
+        while sgx <= last_gx:
+            if sgx >= origin_x:
+                ix = round((sgx - origin_x) / scale_x)
+                if 0 <= ix < w:
+                    draw.line([(ix, 0), (ix, h - 1)], fill=sub_line_color, width=1)
+            sgx += step
+
+        sgy = first_gy - sub_step
+        while sgy <= last_gy:
+            if sgy >= origin_y:
+                iy = round((sgy - origin_y) / scale_y)
+                if 0 <= iy < h:
+                    draw.line([(0, iy), (w - 1, iy)], fill=sub_line_color, width=1)
+            sgy += step
+
     for gx in range(first_gx, last_gx + 1, step):
         ix = round((gx - origin_x) / scale_x)
         if 0 <= ix < w:
@@ -1123,8 +1152,6 @@ def draw_coordinate_grid(
             draw.rectangle([lx - 1, 2, lx + tw + 3, 2 + th + 3], fill=pill_color)
             draw.text((lx + 1, 3), label, fill=text_color, font=font)
 
-    first_gy = math.ceil(origin_y / step) * step
-    last_gy = int(origin_y + logical_height)
     for gy in range(first_gy, last_gy + 1, step):
         iy = round((gy - origin_y) / scale_y)
         if 0 <= iy < h:
@@ -1671,40 +1698,158 @@ def _capture_raw_image(
     )
 
 
-def _find_text_matches(
-    query: str,
-    monitor: str | None = None,
-    region: list[int] | None = None,
-    case_sensitive: bool = False,
-    match_mode: str = "contains",
-    min_confidence: float = 30.0,
-    window: str | None = None,
-    workspace: str | None = None,
-) -> dict[str, Any]:
-    """Capture screen/window/workspace and run tesseract TSV OCR to locate text coordinates."""
-    monitors = get_monitors()
-    pil_img, raw_png, target = _capture_raw_image(
-        monitors=monitors,
-        monitor=monitor,
-        region=region,
-        window=window,
-        workspace=workspace,
-    )
-    raw_w, raw_h = pil_img.size
-    if raw_png is None:
+_SCREENSHOT_PRESETS = ("lean", "detail", "lossless")
+
+
+def _image_diff_ratio(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    pixel_delta: int = 10,
+) -> float:
+    """Return fraction of pixels differing by at least `pixel_delta` in downscaled grayscale."""
+    thumb_w = max(1, min(320, img_a.width, img_b.width))
+    thumb_h = max(1, round(img_a.height * (thumb_w / max(1, img_a.width))))
+    gray_a = img_a.convert("L").resize((thumb_w, thumb_h), Image.Resampling.BILINEAR)
+    gray_b = img_b.convert("L").resize((thumb_w, thumb_h), Image.Resampling.BILINEAR)
+    hist = ImageChops.difference(gray_a, gray_b).histogram()
+    total = sum(hist)
+    if total <= 0:
+        return 0.0
+    delta = max(1, min(255, int(pixel_delta)))
+    return sum(hist[delta:]) / total
+
+
+def _resolve_screenshot_options(
+    max_width: int = 1280,
+    image_format: str | None = None,
+    quality: int = 82,
+    preset: str | None = None,
+) -> tuple[int, str, int]:
+    """Resolve effective (max_width, image_format, quality) from explicit options and preset."""
+    preset_key: str | None = None
+    if preset is not None:
+        preset_key = preset.strip().lower()
+        if preset_key not in _SCREENSHOT_PRESETS:
+            raise ValueError("preset must be 'lean', 'detail', or 'lossless'")
+
+    eff_max_width = int(max_width)
+    eff_quality = int(quality)
+    if preset_key == "lean":
+        eff_max_width = min(eff_max_width, 1024) if eff_max_width > 0 else 1024
+        eff_quality = min(eff_quality, 72)
+        eff_format = image_format if image_format is not None else "webp"
+    elif preset_key == "detail":
+        if eff_max_width == 1280:
+            eff_max_width = 1600
+        eff_quality = max(eff_quality, 88)
+        eff_format = image_format if image_format is not None else "jpeg"
+    elif preset_key == "lossless":
+        eff_max_width = 0
+        eff_format = image_format if image_format is not None else "png"
+    else:
+        eff_format = (
+            image_format
+            if image_format is not None
+            else ("jpeg" if eff_max_width > 0 else "png")
+        )
+
+    fmt = eff_format.strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in ("png", "jpeg", "webp"):
+        raise ValueError("image_format must be 'png', 'jpeg', or 'webp'")
+
+    clamped_quality = max(30, min(95, eff_quality))
+    return eff_max_width, fmt, clamped_quality
+
+
+def _annotate_match_visual_hints(
+    pil_img: Image.Image,
+    matches: list[dict[str, Any]],
+    origin_x: int,
+    origin_y: int,
+    scale_x: float,
+    scale_y: float,
+) -> list[dict[str, Any]]:
+    """Annotate OCR matches with local grayscale contrast and disabled-state hint."""
+    if not matches or scale_x <= 0 or scale_y <= 0:
+        return matches
+
+    gray = pil_img.convert("L")
+    img_w, img_h = gray.size
+    if img_w <= 0 or img_h <= 0:
+        return matches
+
+    for match in matches:
+        bx, by, bw, bh = match["bbox"]
+        left = max(0, min(img_w - 1, int(math.floor((bx - origin_x) / scale_x)) - 3))
+        top = max(0, min(img_h - 1, int(math.floor((by - origin_y) / scale_y)) - 3))
+        right = max(left + 1, min(img_w, int(math.ceil((bx + bw - origin_x) / scale_x)) + 3))
+        bottom = max(top + 1, min(img_h, int(math.ceil((by + bh - origin_y) / scale_y)) + 3))
+        crop = gray.crop((left, top, right, bottom))
+        hist = crop.histogram()
+        total = sum(hist)
+        if total <= 0:
+            contrast = 0
+        else:
+            low_target = max(1, int(total * 0.05))
+            high_target = max(1, int(total * 0.95))
+            cum = 0
+            p5 = 0
+            p95 = 255
+            found_p5 = False
+            for val, count in enumerate(hist):
+                cum += count
+                if not found_p5 and cum >= low_target:
+                    p5 = val
+                    found_p5 = True
+                if cum >= high_target:
+                    p95 = val
+                    break
+            contrast = max(0, p95 - p5)
+        match["contrast"] = contrast
+        match["likely_disabled"] = contrast < 75
+    return matches
+
+
+def _ocr_tsv_for_image(pil_img: Image.Image, raw_png: bytes | None = None) -> str:
+    """Run tesseract TSV OCR on an in-memory image."""
+    payload = raw_png
+    if payload is None:
         buf = io.BytesIO()
         pil_img.save(buf, format="PNG")
-        raw_png = buf.getvalue()
-
-    scale_x = target["logical_width"] / raw_w
-    scale_y = target["logical_height"] / raw_h
-
+        payload = buf.getvalue()
     tess_proc = _run_cmd(
         ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6", "-l", "eng", "tsv"],
         binary=True,
-        input_data=raw_png,
+        input_data=payload,
     )
-    tsv_text = tess_proc.stdout.decode("utf-8", errors="replace")
+    return tess_proc.stdout.decode("utf-8", errors="replace")
+
+
+def _filter_and_annotate_ocr_matches(
+    tsv_text: str,
+    pil_img: Image.Image,
+    target: dict[str, Any],
+    query: str,
+    case_sensitive: bool = False,
+    match_mode: str = "contains",
+    min_confidence: float = 30.0,
+    near: list[int] | None = None,
+    below_text: str | None = None,
+    above_text: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Parse OCR matches and apply optional spatial anchors, contrast hints, and distance sort."""
+    raw_w, raw_h = pil_img.size
+    scale_x = target["logical_width"] / raw_w
+    scale_y = target["logical_height"] / raw_h
+
+    near_pt: tuple[int, int] | None = None
+    if near is not None:
+        if not isinstance(near, (list, tuple)) or len(near) != 2:
+            raise ValueError("near must be a 2-element list [x, y]")
+        near_pt = (int(near[0]), int(near[1]))
+
     matches = parse_tesseract_tsv(
         tsv_text=tsv_text,
         query=query,
@@ -1715,6 +1860,121 @@ def _find_text_matches(
         case_sensitive=case_sensitive,
         match_mode=match_mode,
         min_confidence=min_confidence,
+    )
+
+    extra_meta: dict[str, Any] = {}
+    if below_text is not None:
+        clean_below = below_text.strip()
+        if not clean_below:
+            raise ValueError("below_text must not be empty")
+        anchors = parse_tesseract_tsv(
+            tsv_text=tsv_text,
+            query=clean_below,
+            origin_x=target["origin_x"],
+            origin_y=target["origin_y"],
+            scale_x=scale_x,
+            scale_y=scale_y,
+            case_sensitive=case_sensitive,
+            match_mode="contains",
+            min_confidence=min_confidence,
+        )
+        if not anchors:
+            matches = []
+            extra_meta["anchor_below"] = None
+            extra_meta["anchor_missing"] = "below_text"
+        else:
+            anchor = anchors[0]
+            extra_meta["anchor_below"] = anchor
+            y_cutoff = anchor["y"] + max(4, anchor["bbox"][3] // 3)
+            matches = [m for m in matches if m["y"] > y_cutoff]
+
+    if above_text is not None:
+        clean_above = above_text.strip()
+        if not clean_above:
+            raise ValueError("above_text must not be empty")
+        anchors = parse_tesseract_tsv(
+            tsv_text=tsv_text,
+            query=clean_above,
+            origin_x=target["origin_x"],
+            origin_y=target["origin_y"],
+            scale_x=scale_x,
+            scale_y=scale_y,
+            case_sensitive=case_sensitive,
+            match_mode="contains",
+            min_confidence=min_confidence,
+        )
+        if not anchors:
+            matches = []
+            extra_meta["anchor_above"] = None
+            if "anchor_missing" in extra_meta:
+                extra_meta["anchor_missing"] = "below_text, above_text"
+            else:
+                extra_meta["anchor_missing"] = "above_text"
+        else:
+            anchor = anchors[0]
+            extra_meta["anchor_above"] = anchor
+            y_cutoff = anchor["y"] - max(4, anchor["bbox"][3] // 3)
+            matches = [m for m in matches if m["y"] < y_cutoff]
+
+    _annotate_match_visual_hints(
+        pil_img=pil_img,
+        matches=matches,
+        origin_x=target["origin_x"],
+        origin_y=target["origin_y"],
+        scale_x=scale_x,
+        scale_y=scale_y,
+    )
+
+    if near_pt is not None:
+        nx, ny = near_pt
+        for m in matches:
+            m["distance"] = round(math.hypot(m["x"] - nx, m["y"] - ny), 1)
+        matches.sort(key=lambda m: (m["distance"], m["y"], m["x"]))
+
+    return matches, extra_meta
+
+
+def _find_text_matches(
+    query: str,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    case_sensitive: bool = False,
+    match_mode: str = "contains",
+    min_confidence: float = 30.0,
+    window: str | None = None,
+    workspace: str | None = None,
+    near: list[int] | None = None,
+    below_text: str | None = None,
+    above_text: str | None = None,
+) -> dict[str, Any]:
+    """Capture screen/window/workspace and run tesseract TSV OCR to locate text coordinates."""
+    if near is not None and (not isinstance(near, (list, tuple)) or len(near) != 2):
+        raise ValueError("near must be a 2-element list [x, y]")
+    if below_text is not None and not below_text.strip():
+        raise ValueError("below_text must not be empty")
+    if above_text is not None and not above_text.strip():
+        raise ValueError("above_text must not be empty")
+
+    monitors = get_monitors()
+    pil_img, raw_png, target = _capture_raw_image(
+        monitors=monitors,
+        monitor=monitor,
+        region=region,
+        window=window,
+        workspace=workspace,
+    )
+    tsv_text = _ocr_tsv_for_image(pil_img, raw_png=raw_png)
+    matches, extra_meta = _filter_and_annotate_ocr_matches(
+        tsv_text=tsv_text,
+        pil_img=pil_img,
+        target=target,
+        query=query,
+        case_sensitive=case_sensitive,
+        match_mode=match_mode,
+        min_confidence=min_confidence,
+        near=near,
+        below_text=below_text,
+        above_text=above_text,
     )
     capture_meta: dict[str, Any] = {
         "capture_mode": target.get("capture_mode", "monitor"),
@@ -1737,62 +1997,46 @@ def _find_text_matches(
             "workspace": w["workspace"],
         }
 
-    return {
+    out: dict[str, Any] = {
         "query": query,
         "count": len(matches),
         "matches": matches,
         "capture": capture_meta,
     }
+    out.update(extra_meta)
+    return out
 
 
-def _capture_screenshot_parts(
+def _encode_screenshot_from_pil(
+    img: Image.Image,
+    target: dict[str, Any],
+    monitors: list[dict[str, Any]],
     max_width: int = 1280,
-    monitor: str | None = None,
-    region: list[int] | None = None,
-    after_ms: int = 0,
-    image_format: str = "png",
+    image_format: str | None = None,
     quality: int = 82,
     grid: bool = False,
     grid_step: int = 100,
-    interruptible: bool = False,
-    window: str | None = None,
-    workspace: str | None = None,
-) -> tuple[FastMCPImage, dict[str, Any]] | None:
-    """Capture a screenshot, optionally wait, downscale, draw grid, and encode PNG/JPEG."""
-    if after_ms > 0:
-        delay = min(after_ms, 10000) / 1000.0
-        if interruptible:
-            if _interruptible_sleep(delay):
-                return None
-        else:
-            time.sleep(delay)
-
-    fmt = image_format.strip().lower()
-    if fmt == "jpg":
-        fmt = "jpeg"
-    if fmt not in ("png", "jpeg"):
-        raise ValueError("image_format must be 'png' or 'jpeg'")
-    clamped_quality = max(30, min(95, int(quality)))
-
-    monitors = get_monitors()
-    img, _, target = _capture_raw_image(
-        monitors=monitors,
-        monitor=monitor,
-        region=region,
-        window=window,
-        workspace=workspace,
+    preset: str | None = None,
+) -> tuple[FastMCPImage, dict[str, Any]]:
+    """Resize, optionally overlay coordinate grid, and encode a captured PIL image."""
+    eff_max_width, fmt, clamped_quality = _resolve_screenshot_options(
+        max_width=max_width,
+        image_format=image_format,
+        quality=quality,
+        preset=preset,
     )
 
     logical_width = target["logical_width"]
     logical_height = target["logical_height"]
 
     raw_width, raw_height = img.size
-    if max_width > 0 and raw_width > max_width:
-        new_height = max(1, round(raw_height * (max_width / raw_width)))
-        resized = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+    if eff_max_width > 0 and raw_width > eff_max_width:
+        new_height = max(1, round(raw_height * (eff_max_width / raw_width)))
+        resized = img.resize((eff_max_width, new_height), Image.Resampling.LANCZOS)
     else:
         resized = img.copy()
 
+    step = max(25, int(grid_step))
     if grid:
         resized = draw_coordinate_grid(
             resized,
@@ -1800,12 +2044,14 @@ def _capture_screenshot_parts(
             origin_y=target["origin_y"],
             logical_width=logical_width,
             logical_height=logical_height,
-            grid_step=grid_step,
+            grid_step=step,
         )
 
     out_buf = io.BytesIO()
     if fmt == "jpeg":
         resized.convert("RGB").save(out_buf, format="JPEG", quality=clamped_quality, optimize=True)
+    elif fmt == "webp":
+        resized.convert("RGB").save(out_buf, format="WEBP", quality=clamped_quality, method=4)
     else:
         resized.save(out_buf, format="PNG", optimize=True)
     out_width, out_height = resized.size
@@ -1813,6 +2059,9 @@ def _capture_screenshot_parts(
 
     scale_x = logical_width / out_width
     scale_y = logical_height / out_height
+    grid_substep: int | float | None = None
+    if grid and step >= 50:
+        grid_substep = step // 2 if step % 2 == 0 else step / 2
 
     metadata: dict[str, Any] = {
         "capture_mode": target.get("capture_mode", "monitor"),
@@ -1827,8 +2076,11 @@ def _capture_screenshot_parts(
         "image_width": out_width,
         "image_height": out_height,
         "image_format": fmt,
+        "file_size_bytes": len(encoded_bytes),
+        "preset": preset.strip().lower() if preset is not None else None,
         "grid": bool(grid),
-        "grid_step": max(25, int(grid_step)) if grid else None,
+        "grid_step": step if grid else None,
+        "grid_substep": grid_substep,
         "scale_factor": scale_x,
         "scale_x": scale_x,
         "scale_y": scale_y,
@@ -1854,18 +2106,70 @@ def _capture_screenshot_parts(
     return FastMCPImage(data=encoded_bytes, format=fmt), metadata
 
 
+def _capture_screenshot_parts(
+    max_width: int = 1280,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    after_ms: int = 0,
+    image_format: str | None = "png",
+    quality: int = 82,
+    grid: bool = False,
+    grid_step: int = 100,
+    interruptible: bool = False,
+    window: str | None = None,
+    workspace: str | None = None,
+    preset: str | None = None,
+) -> tuple[FastMCPImage, dict[str, Any]] | None:
+    """Capture a screenshot, optionally wait, downscale, draw grid, and encode PNG/JPEG/WebP."""
+    if after_ms > 0:
+        delay = min(after_ms, 10000) / 1000.0
+        if interruptible:
+            if _interruptible_sleep(delay):
+                return None
+        else:
+            time.sleep(delay)
+
+    _resolve_screenshot_options(
+        max_width=max_width,
+        image_format=image_format,
+        quality=quality,
+        preset=preset,
+    )
+
+    monitors = get_monitors()
+    img, _, target = _capture_raw_image(
+        monitors=monitors,
+        monitor=monitor,
+        region=region,
+        window=window,
+        workspace=workspace,
+    )
+    return _encode_screenshot_from_pil(
+        img=img,
+        target=target,
+        monitors=monitors,
+        max_width=max_width,
+        image_format=image_format,
+        quality=quality,
+        grid=grid,
+        grid_step=grid_step,
+        preset=preset,
+    )
+
+
 def _maybe_attach_post_screenshot(
     result_dict: dict[str, Any],
     screenshot_after_ms: int | None,
     monitor: str | None = None,
     region: list[int] | None = None,
     max_width: int = 1280,
-    image_format: str = "jpeg",
+    image_format: str | None = "jpeg",
     quality: int = 82,
     grid: bool = False,
     grid_step: int = 100,
+    preset: str | None = None,
 ) -> str | list[Any]:
-    """Attach an optional post-action verification screenshot (JPEG by default) to a tool result."""
+    """Attach an optional post-action verification screenshot (JPEG/WebP) to a tool result."""
     if screenshot_after_ms is None:
         return json.dumps(result_dict)
 
@@ -1879,6 +2183,7 @@ def _maybe_attach_post_screenshot(
         grid=grid,
         grid_step=grid_step,
         interruptible=True,
+        preset=preset,
     )
     if captured is None:
         return ABORTED_MSG
@@ -1900,6 +2205,7 @@ def screenshot(
     grid_step: int = 100,
     window: str | None = None,
     workspace: str | None = None,
+    preset: str | None = None,
 ) -> str | list[Any]:
     """Capture the screen, a specific window, or an (in)active workspace without switching focus.
 
@@ -1909,31 +2215,33 @@ def screenshot(
                  Defaults to the currently focused monitor. Cannot be combined with window or workspace.
         after_ms: Optional interruptible delay in milliseconds (capped at 10000ms) before capturing.
         region: Optional global logical crop box [x, y, width, height].
-        image_format: Output format 'jpeg' or 'png'. Defaults to 'jpeg' when max_width > 0 (downscaling),
-                      and 'png' when max_width <= 0.
-        quality: JPEG quality 30-95 (default 82).
-        grid: Overlay subtle labeled global (x, y) grid lines directly on the screenshot.
-        grid_step: Grid spacing in global logical pixels when grid=True (default 100).
+        image_format: Output format 'jpeg', 'webp', or 'png'. Defaults to 'jpeg' when max_width > 0
+                      (or 'webp' for preset='lean'), and 'png' when max_width <= 0.
+        quality: JPEG/WebP quality 30-95 (default 82).
+        grid: Overlay subtle labeled global (x, y) grid lines (plus unlabeled half-step sub-grid) on the screenshot.
+        grid_step: Major grid spacing in global logical pixels when grid=True (default 100).
         window: Optional window selector (address like '0x...', class, or title substring).
                 Captures that window directly via `grim -T` even if on an inactive workspace
                 (reflects its last rendered frame; silently spawned windows may need one visit first).
         workspace: Optional workspace name/ID (e.g. '1', '21'). Active workspaces capture directly via
                    their monitor output; inactive workspaces capture via `grim -T` (or stitch multi-window
                    layouts) without switching workspaces or moving focus.
+        preset: Optional encoding preset: 'lean' (max_width<=1024, webp, quality<=72),
+                'detail' (max_width 1600, jpeg, quality>=88), or 'lossless' (raw png).
     """
-    resolved_format = image_format if image_format is not None else ("jpeg" if max_width > 0 else "png")
     captured = _capture_screenshot_parts(
         max_width=max_width,
         monitor=monitor,
         region=region,
         after_ms=after_ms,
-        image_format=resolved_format,
+        image_format=image_format,
         quality=quality,
         grid=grid,
         grid_step=grid_step,
         interruptible=after_ms > 0,
         window=window,
         workspace=workspace,
+        preset=preset,
     )
     if captured is None:
         return ABORTED_MSG
@@ -1951,12 +2259,15 @@ def find_text(
     min_confidence: float = 30.0,
     window: str | None = None,
     workspace: str | None = None,
+    near: list[int] | None = None,
+    below_text: str | None = None,
+    above_text: str | None = None,
 ) -> str:
     """Locate visible text via tesseract OCR on screen, window, or (in)active workspace.
 
-    Supports optional `window` (address/class/title) or `workspace` ('1', '21', etc.) to OCR
-    inactive workspaces/windows without switching focus. Returns JSON matches sorted top-to-bottom,
-    left-to-right with x, y, bbox, and target_size without adding image tokens to context.
+    Supports optional `window`/`workspace` (including inactive workspaces without switching focus),
+    spatial filters (`region`, `below_text`, `above_text`, and `near=[x, y]` distance sorting),
+    and returns JSON matches with x, y, bbox, target_size, contrast, and likely_disabled hints.
     """
     return json.dumps(
         _find_text_matches(
@@ -1968,6 +2279,9 @@ def find_text(
             min_confidence=min_confidence,
             window=window,
             workspace=workspace,
+            near=near,
+            below_text=below_text,
+            above_text=above_text,
         ),
         indent=2,
     )
@@ -2401,17 +2715,26 @@ def hotkey(modifiers: str, key: str, window: str = "activewindow") -> str:
 def scroll(
     direction: str,
     amount: int,
+    x: int | None = None,
+    y: int | None = None,
+    fast: bool = False,
+    cadence: str | None = None,
     screenshot_after_ms: int | None = None,
     screenshot_region: list[int] | None = None,
     screenshot_max_width: int = 1280,
     screenshot_grid: bool = False,
 ) -> str | list[Any]:
-    """Scroll via ydotool in uneven, human-like increments, with optional post-scroll screenshot.
+    """Scroll via ydotool with optional target positioning and cadence control.
 
-    Checks STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before starting and before every scroll increment.
+    When (x, y) is given, moves the cursor there without clicking before scrolling so the
+    intended pane receives wheel events without changing focus or triggering controls.
+    Use cadence='minimal' for deterministic single-burst scrolling.
     """
     if is_stopped():
         return ABORTED_MSG
+
+    if (x is None) != (y is None):
+        raise ValueError("x and y must be provided together")
 
     dir_key = direction.strip().lower()
     if dir_key not in _SCROLL_DIRS:
@@ -2419,17 +2742,36 @@ def scroll(
     if amount <= 0:
         raise ValueError("amount must be a positive integer")
 
+    mode = resolve_cadence(cadence, fast)
     dx, dy = _SCROLL_DIRS[dir_key]
-    chunks = plan_scroll_chunks(amount)
-    detail = f"Scroll {dir_key} x{amount}"
+    chunks = plan_scroll_chunks(amount, cadence=mode)
+    target_mon = _try_monitor_at_point(int(x), int(y)) if x is not None and y is not None else ""
+    detail = f"Scroll {dir_key} x{amount}" + (f" @ ({x},{y})" if x is not None else "")
 
-    with _active_action("scroll", detail):
+    with _active_action("scroll", detail, monitor=target_mon):
+        if x is not None and y is not None:
+            path = generate_bezier_path(_read_cursor_pos(), (int(x), int(y)), cadence=mode)
+            if _move_cursor_path(path):
+                return ABORTED_MSG
+            hover_settle = (
+                random.uniform(0.010, 0.020)
+                if mode == "minimal"
+                else (random.uniform(0.020, 0.035) if mode == "fast" else random.uniform(0.035, 0.065))
+            )
+            if _interruptible_sleep(hover_settle):
+                return ABORTED_MSG
+
         for idx, chunk in enumerate(chunks):
             if is_stopped():
                 return ABORTED_MSG
             _run_cmd(["ydotool", "mousemove", "--wheel", "--", str(dx * chunk), str(dy * chunk)])
             if idx < len(chunks) - 1:
-                if _interruptible_sleep(random.uniform(0.035, 0.115)):
+                inter_delay = (
+                    random.uniform(0.015, 0.040)
+                    if mode == "fast"
+                    else random.uniform(0.035, 0.115)
+                )
+                if _interruptible_sleep(inter_delay):
                     return ABORTED_MSG
 
     return _maybe_attach_post_screenshot(
@@ -2438,6 +2780,9 @@ def scroll(
             "direction": dir_key,
             "amount": amount,
             "chunks": chunks,
+            "cadence": mode,
+            "fast": mode in ("fast", "minimal"),
+            "position": {"x": int(x), "y": int(y)} if x is not None and y is not None else None,
         },
         screenshot_after_ms=screenshot_after_ms,
         region=screenshot_region,
@@ -2445,6 +2790,560 @@ def scroll(
         image_format="jpeg",
         grid=screenshot_grid,
     )
+
+
+@mcp.tool(output_schema=None)
+def scroll_and_capture(
+    direction: str = "down",
+    amount: int = 5,
+    steps: int = 3,
+    x: int | None = None,
+    y: int | None = None,
+    settle_ms: int = 250,
+    include_initial: bool = True,
+    stop_when_unchanged: bool = True,
+    change_threshold: float = 0.002,
+    return_to_start: bool = False,
+    stitch: bool = False,
+    cadence: str = "minimal",
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    max_width: int = 1024,
+    image_format: str | None = None,
+    quality: int = 75,
+    grid: bool = False,
+    grid_step: int = 100,
+    preset: str | None = None,
+) -> str | list[Any]:
+    """Scroll down/up/left/right across multiple steps and capture all frames in a single MCP turn.
+
+    Moves cursor to (x, y) without clicking if provided, optionally captures the initial frame,
+    scrolls `steps` times by `amount`, stops early when the pane hits its scroll boundary
+    (`stop_when_unchanged=True`), and optionally stitches frames into one tall composite image.
+    """
+    if is_stopped():
+        return ABORTED_MSG
+
+    if (x is None) != (y is None):
+        raise ValueError("x and y must be provided together")
+
+    dir_key = direction.strip().lower()
+    if dir_key not in _SCROLL_DIRS:
+        raise ValueError(f"Unsupported direction '{direction}'. Choose from: up, down, left, right.")
+    opp_dir = {"down": "up", "up": "down", "left": "right", "right": "left"}[dir_key]
+
+    amt = int(amount)
+    if amt <= 0:
+        raise ValueError("amount must be a positive integer")
+    n_steps = int(steps)
+    if n_steps < 1 or n_steps > 10:
+        raise ValueError("steps must be between 1 and 10")
+    settle = int(settle_ms)
+    if settle < 0 or settle > 5000:
+        raise ValueError("settle_ms must be between 0 and 5000")
+    thresh = float(change_threshold)
+    if thresh <= 0.0 or thresh > 1.0:
+        raise ValueError("change_threshold must be in (0, 1]")
+
+    mode = resolve_cadence(cadence)
+    eff_max_width, eff_fmt, eff_quality = _resolve_screenshot_options(
+        max_width=max_width,
+        image_format=image_format,
+        quality=quality,
+        preset=preset,
+    )
+
+    dx, dy = _SCROLL_DIRS[dir_key]
+    odx, ody = _SCROLL_DIRS[opp_dir]
+    target_mon = _try_monitor_at_point(int(x), int(y)) if x is not None and y is not None else ""
+    detail = f"Scroll & capture {dir_key} x{amt} ({n_steps} steps)"
+
+    frames: list[tuple[Image.Image, dict[str, Any], list[dict[str, Any]], int]] = []
+    step_diffs: list[float] = []
+    executed_scrolls = 0
+    stopped_early = False
+
+    def _run_scroll_burst(step_dx: int, step_dy: int) -> bool:
+        chunks = plan_scroll_chunks(amt, cadence=mode)
+        for c_idx, chunk in enumerate(chunks):
+            if is_stopped():
+                return True
+            _run_cmd(["ydotool", "mousemove", "--wheel", "--", str(step_dx * chunk), str(step_dy * chunk)])
+            if c_idx < len(chunks) - 1:
+                inter_delay = (
+                    random.uniform(0.015, 0.040)
+                    if mode == "fast"
+                    else random.uniform(0.035, 0.115)
+                )
+                if _interruptible_sleep(inter_delay):
+                    return True
+        return False
+
+    with _active_action("scroll_and_capture", detail, monitor=target_mon):
+        if x is not None and y is not None:
+            path = generate_bezier_path(_read_cursor_pos(), (int(x), int(y)), cadence=mode)
+            if _move_cursor_path(path):
+                return ABORTED_MSG
+            hover_settle = (
+                random.uniform(0.010, 0.020)
+                if mode == "minimal"
+                else (random.uniform(0.020, 0.035) if mode == "fast" else random.uniform(0.035, 0.065))
+            )
+            if _interruptible_sleep(hover_settle):
+                return ABORTED_MSG
+
+        if include_initial:
+            if is_stopped():
+                return ABORTED_MSG
+            mons_0 = get_monitors()
+            pil_0, _, tgt_0 = _capture_raw_image(monitors=mons_0, monitor=monitor, region=region)
+            frames.append((pil_0, tgt_0, mons_0, 0))
+
+        prev_img: Image.Image | None = frames[-1][0] if frames else None
+        for step_idx in range(1, n_steps + 1):
+            if _run_scroll_burst(dx, dy):
+                return ABORTED_MSG
+            executed_scrolls += 1
+            if settle > 0 and _interruptible_sleep(settle / 1000.0):
+                return ABORTED_MSG
+            if is_stopped():
+                return ABORTED_MSG
+
+            mons_i = get_monitors()
+            pil_i, _, tgt_i = _capture_raw_image(monitors=mons_i, monitor=monitor, region=region)
+            if prev_img is not None:
+                diff = _image_diff_ratio(prev_img, pil_i)
+                step_diffs.append(round(diff, 6))
+                if stop_when_unchanged and diff < thresh:
+                    stopped_early = True
+                    break
+            frames.append((pil_i, tgt_i, mons_i, step_idx))
+            prev_img = pil_i
+
+        if return_to_start and executed_scrolls > 0:
+            for r_idx in range(executed_scrolls):
+                if _run_scroll_burst(odx, ody):
+                    return ABORTED_MSG
+                if r_idx < executed_scrolls - 1 and _interruptible_sleep(0.03):
+                    return ABORTED_MSG
+
+    step = max(25, int(grid_step))
+    if not stitch:
+        img_objs: list[FastMCPImage] = []
+        frame_metas: list[dict[str, Any]] = []
+        for idx, (pil_f, tgt_f, mons_f, s_idx) in enumerate(frames):
+            img_obj, meta = _encode_screenshot_from_pil(
+                img=pil_f,
+                target=tgt_f,
+                monitors=mons_f,
+                max_width=max_width,
+                image_format=image_format,
+                quality=quality,
+                grid=grid,
+                grid_step=step,
+                preset=preset,
+            )
+            meta["frame_index"] = idx
+            meta["scroll_step"] = s_idx
+            img_objs.append(img_obj)
+            frame_metas.append(meta)
+
+        summary: dict[str, Any] = {
+            "status": "ok",
+            "direction": dir_key,
+            "amount": amt,
+            "steps_requested": n_steps,
+            "scrolls_executed": executed_scrolls,
+            "frames_captured": len(img_objs),
+            "stopped_early": stopped_early,
+            "returned_to_start": bool(return_to_start and executed_scrolls > 0),
+            "stitched": False,
+            "cadence": mode,
+            "position": {"x": int(x), "y": int(y)} if x is not None and y is not None else None,
+            "step_diffs": step_diffs,
+            "total_bytes": sum(int(m["file_size_bytes"]) for m in frame_metas),
+            "frames": frame_metas,
+        }
+        return [*img_objs, json.dumps(summary, indent=2)]
+
+    # Stitched mode: stack resized frames with header bars into one image
+    header_h = 22
+    font = ImageFont.load_default(size=12)
+    base_w = frames[0][0].width
+    target_w = eff_max_width if (eff_max_width > 0 and base_w > eff_max_width) else base_w
+
+    rendered_panels: list[Image.Image] = []
+    frame_offsets: list[dict[str, Any]] = []
+    y_cursor = 0
+    for idx, (pil_f, tgt_f, _mons_f, s_idx) in enumerate(frames):
+        if pil_f.width != target_w:
+            panel_h = max(1, round(pil_f.height * (target_w / pil_f.width)))
+            panel = pil_f.resize((target_w, panel_h), Image.Resampling.LANCZOS)
+        else:
+            panel = pil_f.copy()
+            panel_h = panel.height
+
+        if grid:
+            panel = draw_coordinate_grid(
+                panel,
+                origin_x=tgt_f["origin_x"],
+                origin_y=tgt_f["origin_y"],
+                logical_width=tgt_f["logical_width"],
+                logical_height=tgt_f["logical_height"],
+                grid_step=step,
+            )
+
+        header = Image.new("RGB", (target_w, header_h), (24, 26, 32))
+        hdraw = ImageDraw.Draw(header)
+        hdraw.text((8, 4), f"Frame {idx} (scroll step {s_idx})", fill=(240, 240, 245), font=font)
+        rendered_panels.append(header)
+        rendered_panels.append(panel.convert("RGB"))
+        frame_offsets.append(
+            {
+                "frame_index": idx,
+                "scroll_step": s_idx,
+                "stitched_y": y_cursor + header_h,
+                "panel_width": target_w,
+                "panel_height": panel_h,
+                "origin_x": tgt_f["origin_x"],
+                "origin_y": tgt_f["origin_y"],
+                "logical_width": tgt_f["logical_width"],
+                "logical_height": tgt_f["logical_height"],
+            }
+        )
+        y_cursor += header_h + panel_h
+
+    canvas = Image.new("RGB", (target_w, max(1, y_cursor)), (18, 18, 22))
+    paste_y = 0
+    for part in rendered_panels:
+        canvas.paste(part, (0, paste_y))
+        paste_y += part.height
+
+    out_buf = io.BytesIO()
+    if eff_fmt == "jpeg":
+        canvas.save(out_buf, format="JPEG", quality=eff_quality, optimize=True)
+    elif eff_fmt == "webp":
+        canvas.save(out_buf, format="WEBP", quality=eff_quality, method=4)
+    else:
+        canvas.save(out_buf, format="PNG", optimize=True)
+    encoded = out_buf.getvalue()
+
+    stitched_summary: dict[str, Any] = {
+        "status": "ok",
+        "direction": dir_key,
+        "amount": amt,
+        "steps_requested": n_steps,
+        "scrolls_executed": executed_scrolls,
+        "frames_captured": len(frames),
+        "stopped_early": stopped_early,
+        "returned_to_start": bool(return_to_start and executed_scrolls > 0),
+        "stitched": True,
+        "image_width": canvas.width,
+        "image_height": canvas.height,
+        "image_format": eff_fmt,
+        "file_size_bytes": len(encoded),
+        "cadence": mode,
+        "position": {"x": int(x), "y": int(y)} if x is not None and y is not None else None,
+        "step_diffs": step_diffs,
+        "frames": frame_offsets,
+    }
+    return [FastMCPImage(data=encoded, format=eff_fmt), json.dumps(stitched_summary, indent=2)]
+
+
+def _wait_for_impl(
+    mode: str = "auto",
+    text: str | None = None,
+    any_of: list[str] | None = None,
+    gone: bool = False,
+    timeout_ms: int = 4000,
+    poll_ms: int = 200,
+    stable_ms: int = 400,
+    change_threshold: float = 0.002,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    window: str | None = None,
+    workspace: str | None = None,
+    case_sensitive: bool = False,
+    match_mode: str = "contains",
+    min_confidence: float = 30.0,
+    return_screenshot: bool = False,
+    screenshot_max_width: int = 1280,
+    screenshot_format: str | None = None,
+    screenshot_quality: int = 82,
+    screenshot_grid: bool = False,
+    screenshot_grid_step: int = 100,
+    screenshot_preset: str | None = None,
+) -> tuple[dict[str, Any], FastMCPImage | None] | None:
+    """Poll locally for OCR text, pixel change, or UI settle; returns None if aborted."""
+    if is_stopped():
+        return None
+
+    raw_mode = mode.strip().lower()
+    if raw_mode not in ("auto", "text", "change", "stable", "change_then_stable"):
+        raise ValueError("mode must be 'auto', 'text', 'change', 'stable', or 'change_then_stable'")
+
+    queries: list[str] = []
+    if text is not None:
+        clean_t = text.strip()
+        if not clean_t:
+            raise ValueError("text must not be empty")
+        queries.append(clean_t)
+    if any_of is not None:
+        if not isinstance(any_of, (list, tuple)):
+            raise ValueError("any_of must be a list of strings")
+        for item in any_of:
+            clean_item = str(item).strip()
+            if not clean_item:
+                raise ValueError("any_of entries must not be empty")
+            queries.append(clean_item)
+
+    eff_mode = ("text" if queries else "stable") if raw_mode == "auto" else raw_mode
+    if eff_mode == "text" and not queries:
+        raise ValueError("wait_for(mode='text') requires text or non-empty any_of")
+
+    eff_timeout_ms = max(0, min(int(timeout_ms), 30000))
+    eff_poll_ms = max(50, min(int(poll_ms), 2000))
+    eff_stable_ms = max(0, min(int(stable_ms), 10000))
+    eff_thresh = float(change_threshold)
+    if eff_thresh <= 0.0 or eff_thresh > 1.0:
+        raise ValueError("change_threshold must be in (0, 1]")
+
+    eff_ss_format = (
+        screenshot_format
+        if screenshot_format is not None
+        else (None if screenshot_preset is not None else "jpeg")
+    )
+    if return_screenshot:
+        _resolve_screenshot_options(
+            max_width=screenshot_max_width,
+            image_format=eff_ss_format,
+            quality=screenshot_quality,
+            preset=screenshot_preset,
+        )
+
+    start_t = time.monotonic()
+    deadline = start_t + (eff_timeout_ms / 1000.0)
+    polls = 0
+    ocr_runs = 0
+    baseline_img: Image.Image | None = None
+    prev_img: Image.Image | None = None
+    last_ocr_img: Image.Image | None = None
+    last_tsv_text: str = ""
+    saw_change = eff_mode != "change_then_stable"
+    stable_since: float | None = None
+    latest_img: Image.Image | None = None
+    latest_tgt: dict[str, Any] | None = None
+    latest_mons: list[dict[str, Any]] | None = None
+    matched_query: str | None = None
+    matched_items: list[dict[str, Any]] = []
+    last_diff = 0.0
+    timed_out = False
+
+    while True:
+        if is_stopped():
+            return None
+        polls += 1
+        now = time.monotonic()
+
+        mons = get_monitors()
+        pil_img, raw_png, tgt = _capture_raw_image(
+            monitors=mons,
+            monitor=monitor,
+            region=region,
+            window=window,
+            workspace=workspace,
+        )
+        latest_img, latest_tgt, latest_mons = pil_img, tgt, mons
+
+        done = False
+        if eff_mode == "text":
+            if last_ocr_img is not None and _image_diff_ratio(last_ocr_img, pil_img, pixel_delta=4) == 0.0:
+                tsv_text = last_tsv_text
+            else:
+                tsv_text = _ocr_tsv_for_image(pil_img, raw_png=raw_png)
+                last_ocr_img = pil_img
+                last_tsv_text = tsv_text
+                ocr_runs += 1
+
+            any_hit = False
+            for q in queries:
+                hits, _ = _filter_and_annotate_ocr_matches(
+                    tsv_text=tsv_text,
+                    pil_img=pil_img,
+                    target=tgt,
+                    query=q,
+                    case_sensitive=case_sensitive,
+                    match_mode=match_mode,
+                    min_confidence=min_confidence,
+                )
+                if hits:
+                    any_hit = True
+                    if not gone:
+                        matched_query = q
+                        matched_items = hits
+                        done = True
+                        break
+            if gone and not any_hit:
+                done = True
+        elif eff_mode == "change":
+            if baseline_img is None:
+                baseline_img = pil_img
+            else:
+                last_diff = _image_diff_ratio(baseline_img, pil_img)
+                if last_diff >= eff_thresh:
+                    done = True
+        elif eff_mode == "stable":
+            if prev_img is None:
+                prev_img = pil_img
+                stable_since = now
+                if eff_stable_ms == 0:
+                    done = True
+            else:
+                last_diff = _image_diff_ratio(prev_img, pil_img)
+                prev_img = pil_img
+                if last_diff <= eff_thresh:
+                    if stable_since is None:
+                        stable_since = now
+                    if (now - stable_since) * 1000.0 >= eff_stable_ms:
+                        done = True
+                else:
+                    stable_since = now
+        else:  # change_then_stable
+            if baseline_img is None:
+                baseline_img = pil_img
+                prev_img = pil_img
+            elif not saw_change:
+                last_diff = _image_diff_ratio(baseline_img, pil_img)
+                prev_img = pil_img
+                if last_diff >= eff_thresh:
+                    saw_change = True
+                    stable_since = now
+                    if eff_stable_ms == 0:
+                        done = True
+            else:
+                assert prev_img is not None
+                last_diff = _image_diff_ratio(prev_img, pil_img)
+                prev_img = pil_img
+                if last_diff <= eff_thresh:
+                    if stable_since is None:
+                        stable_since = now
+                    if (now - stable_since) * 1000.0 >= eff_stable_ms:
+                        done = True
+                else:
+                    stable_since = now
+
+        if done:
+            break
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        if _interruptible_sleep(min(eff_poll_ms / 1000.0, remaining)):
+            return None
+
+    elapsed_ms = max(0, round((time.monotonic() - start_t) * 1000))
+    result: dict[str, Any] = {
+        "status": "timeout" if timed_out else "ok",
+        "mode": eff_mode,
+        "matched": not timed_out,
+        "elapsed_ms": elapsed_ms,
+        "polls": polls,
+        "ocr_runs": ocr_runs,
+        "last_diff_ratio": round(last_diff, 6),
+    }
+    if eff_mode == "text":
+        result["queries"] = queries
+        result["gone"] = bool(gone)
+        result["matched_query"] = matched_query
+        result["matches"] = matched_items
+    elif eff_mode == "change_then_stable":
+        result["saw_change"] = saw_change
+
+    img_obj: FastMCPImage | None = None
+    if return_screenshot and latest_img is not None and latest_tgt is not None and latest_mons is not None:
+        img_obj, ss_meta = _encode_screenshot_from_pil(
+            img=latest_img,
+            target=latest_tgt,
+            monitors=latest_mons,
+            max_width=screenshot_max_width,
+            image_format=eff_ss_format,
+            quality=screenshot_quality,
+            grid=screenshot_grid,
+            grid_step=screenshot_grid_step,
+            preset=screenshot_preset,
+        )
+        result["screenshot"] = ss_meta
+
+    return result, img_obj
+
+
+@mcp.tool(output_schema=None)
+def wait_for(
+    mode: str = "auto",
+    text: str | None = None,
+    any_of: list[str] | None = None,
+    gone: bool = False,
+    timeout_ms: int = 4000,
+    poll_ms: int = 200,
+    stable_ms: int = 400,
+    change_threshold: float = 0.002,
+    monitor: str | None = None,
+    region: list[int] | None = None,
+    window: str | None = None,
+    workspace: str | None = None,
+    case_sensitive: bool = False,
+    match_mode: str = "contains",
+    min_confidence: float = 30.0,
+    return_screenshot: bool = False,
+    screenshot_max_width: int = 1280,
+    screenshot_format: str | None = None,
+    screenshot_quality: int = 82,
+    screenshot_grid: bool = False,
+    screenshot_grid_step: int = 100,
+    screenshot_preset: str | None = None,
+) -> str | list[Any]:
+    """Poll locally until OCR text appears/disappears, pixels change, or the UI settles.
+
+    Replaces conservative fixed delays with immediate local polling inside the MCP server:
+      - mode='auto': uses 'text' if text/any_of is provided, else 'stable'.
+      - mode='text': waits for `text` or any entry in `any_of` (or absence when `gone=True`),
+        skipping duplicate tesseract runs when consecutive frames are pixel-identical.
+      - mode='change': waits until diff ratio vs. initial baseline >= `change_threshold`.
+      - mode='stable': waits until consecutive frames stay <= `change_threshold` for `stable_ms`.
+      - mode='change_then_stable': waits for a UI transition and then for it to finish settling.
+    Returns status='ok' or status='timeout' (never throws on timeout) and optionally attaches the final screenshot.
+    """
+    out = _wait_for_impl(
+        mode=mode,
+        text=text,
+        any_of=any_of,
+        gone=gone,
+        timeout_ms=timeout_ms,
+        poll_ms=poll_ms,
+        stable_ms=stable_ms,
+        change_threshold=change_threshold,
+        monitor=monitor,
+        region=region,
+        window=window,
+        workspace=workspace,
+        case_sensitive=case_sensitive,
+        match_mode=match_mode,
+        min_confidence=min_confidence,
+        return_screenshot=return_screenshot,
+        screenshot_max_width=screenshot_max_width,
+        screenshot_format=screenshot_format,
+        screenshot_quality=screenshot_quality,
+        screenshot_grid=screenshot_grid,
+        screenshot_grid_step=screenshot_grid_step,
+        screenshot_preset=screenshot_preset,
+    )
+    if out is None:
+        return ABORTED_MSG
+    result, img_obj = out
+    if img_obj is not None:
+        return [img_obj, json.dumps(result, indent=2)]
+    return json.dumps(result, indent=2)
 
 
 @mcp.tool(output_schema=None)
@@ -2552,6 +3451,7 @@ _SUPPORTED_MACRO_ACTIONS = (
     "hotkey",
     "scroll",
     "sleep",
+    "wait_for",
     "switch_workspace",
     "focus_window",
 )
@@ -2565,25 +3465,32 @@ def run_actions(
     screenshot_monitor: str | None = None,
     screenshot_region: list[int] | None = None,
     screenshot_max_width: int = 1280,
-    screenshot_format: str = "jpeg",
+    screenshot_format: str | None = None,
     screenshot_quality: int = 82,
     screenshot_grid: bool = False,
     screenshot_grid_step: int = 100,
+    screenshot_preset: str | None = None,
+    restore_workspace: bool = False,
 ) -> str | list[Any]:
     """Execute a batch macro of desktop actions in a single MCP turn, checking STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before every step.
 
     Supported step dicts (keyed by "action"):
       - {"action": "click", "x": int, "y": int, ...optional button/double_click/click_offset/target_size/fast/cadence}
-      - {"action": "click_text", "query": str, ...optional region/monitor/occurrence/match_mode/case_sensitive/button/double_click/click_offset/target_size/fast/cadence}
+      - {"action": "click_text", "query": str, ...optional region/monitor/near/below_text/above_text/occurrence/match_mode/case_sensitive/button/double_click/click_offset/target_size/fast/cadence}
       - {"action": "drag", "start_x": int, "start_y": int, "end_x": int, "end_y": int, ...optional button/fast/cadence/hold_ms}
       - {"action": "type", "text": str, ...optional fast/cadence}
       - {"action": "paste", "text": str, ...optional restore_clipboard}
       - {"action": "key", "key": str, ...optional modifiers/repeat}
       - {"action": "hotkey", "modifiers": str, "key": str, ...optional window}
-      - {"action": "scroll", "direction": str, "amount": int}
+      - {"action": "scroll", "direction": str, "amount": int, ...optional x/y/fast/cadence}
       - {"action": "sleep", "ms": int}
+      - {"action": "wait_for", ...optional mode/text/any_of/gone/timeout_ms/poll_ms/stable_ms/change_threshold/region/monitor/fail_on_timeout}
       - {"action": "switch_workspace", "workspace": str, ...optional monitor}
       - {"action": "focus_window", ...optional address/window_class/title}
+
+    Set `restore_workspace=True` to snapshot the active workspace/monitor before running, capture any
+    post-action verification screenshot on the target workspace, and automatically restore the user's
+    original workspace/monitor afterward (skipped if halted via kill-switch).
     """
     if is_stopped():
         return ABORTED_MSG
@@ -2592,135 +3499,230 @@ def run_actions(
     if default_cadence is not None:
         resolve_cadence(default_cadence)
 
+    restore_target: dict[str, str] | None = None
+    if restore_workspace:
+        pre_monitors = get_monitors()
+        focused_mon = next((m for m in pre_monitors if m.get("focused")), pre_monitors[0])
+        ws_val = focused_mon.get("active_workspace")
+        if ws_val is not None and str(ws_val).strip():
+            restore_target = {
+                "monitor": str(focused_mon["name"]),
+                "workspace": str(ws_val),
+                "multi_monitor": "1" if len(pre_monitors) > 1 else "0",
+            }
+
     step_results: list[dict[str, Any]] = []
-    for idx, step in enumerate(steps):
-        if is_stopped():
-            return ABORTED_MSG
-        if not isinstance(step, dict) or not step.get("action"):
-            raise ValueError(f"Step {idx} must be an object with an 'action' field")
+    aborted = False
+    post_output: str | list[Any] | None = None
 
-        action = str(step["action"]).strip().lower()
-        step_cadence = step.get("cadence", default_cadence)
-        res_str: str | list[Any]
-        if action == "click":
-            res_str = move_and_click(
-                x=int(step["x"]),
-                y=int(step["y"]),
-                button=str(step.get("button", "left")),
-                double_click=bool(step.get("double_click", False)),
-                click_offset=step.get("click_offset"),
-                target_size=step.get("target_size"),
-                fast=bool(step.get("fast", False)),
-                cadence=step_cadence,
-            )
-        elif action == "click_text":
-            ocr = _find_text_matches(
-                query=str(step["query"]),
-                monitor=step.get("monitor"),
-                region=step.get("region"),
-                case_sensitive=bool(step.get("case_sensitive", False)),
-                match_mode=str(step.get("match_mode", "contains")),
-                min_confidence=float(step.get("min_confidence", 30.0)),
-            )
-            occ = int(step.get("occurrence", 0))
-            matches = ocr["matches"]
-            if occ < 0 or occ >= len(matches):
-                raise ValueError(
-                    f"click_text step {idx} could not find occurrence {occ} for {step['query']!r} "
-                    f"(found {len(matches)} matches)"
+    try:
+        for idx, step in enumerate(steps):
+            if is_stopped():
+                aborted = True
+                break
+            if not isinstance(step, dict) or not step.get("action"):
+                raise ValueError(f"Step {idx} must be an object with an 'action' field")
+
+            action = str(step["action"]).strip().lower()
+            step_cadence = step.get("cadence", default_cadence)
+            res_str: str | list[Any]
+            if action == "click":
+                res_str = move_and_click(
+                    x=int(step["x"]),
+                    y=int(step["y"]),
+                    button=str(step.get("button", "left")),
+                    double_click=bool(step.get("double_click", False)),
+                    click_offset=step.get("click_offset"),
+                    target_size=step.get("target_size"),
+                    fast=bool(step.get("fast", False)),
+                    cadence=step_cadence,
                 )
-            match = matches[occ]
-            res_str = move_and_click(
-                x=int(match["x"]),
-                y=int(match["y"]),
-                button=str(step.get("button", "left")),
-                double_click=bool(step.get("double_click", False)),
-                click_offset=step.get("click_offset"),
-                target_size=step.get("target_size", match["target_size"]),
-                fast=bool(step.get("fast", False)),
-                cadence=step_cadence,
-            )
-        elif action == "drag":
-            res_str = drag(
-                start_x=int(step["start_x"]),
-                start_y=int(step["start_y"]),
-                end_x=int(step["end_x"]),
-                end_y=int(step["end_y"]),
-                button=str(step.get("button", "left")),
-                fast=bool(step.get("fast", False)),
-                cadence=step_cadence,
-                hold_ms=int(step.get("hold_ms", 60)),
-            )
-        elif action == "type":
-            res_str = type_text(
-                text=str(step["text"]),
-                fast=bool(step.get("fast", False)),
-                cadence=step_cadence,
-            )
-        elif action == "paste":
-            res_str = paste_text(
-                text=str(step["text"]),
-                restore_clipboard=bool(step.get("restore_clipboard", False)),
-            )
-        elif action == "key":
-            res_str = press_key(
-                key=str(step["key"]),
-                modifiers=str(step.get("modifiers", "")),
-                repeat=int(step.get("repeat", 1)),
-            )
-        elif action == "hotkey":
-            res_str = hotkey(
-                modifiers=str(step.get("modifiers", "")),
-                key=str(step["key"]),
-                window=str(step.get("window", "activewindow")),
-            )
-        elif action == "scroll":
-            res_str = scroll(
-                direction=str(step["direction"]),
-                amount=int(step["amount"]),
-            )
-        elif action == "sleep":
-            ms = min(max(0, int(step["ms"])), 10000)
-            if _interruptible_sleep(ms / 1000.0):
-                return ABORTED_MSG
-            res_str = json.dumps({"status": "ok", "slept_ms": ms})
-        elif action == "switch_workspace":
-            res_str = switch_workspace(
-                workspace=str(step["workspace"]),
-                monitor=step.get("monitor"),
-            )
-        elif action == "focus_window":
-            res_str = focus_window(
-                address=step.get("address"),
-                window_class=step.get("window_class"),
-                title=step.get("title"),
-            )
-        else:
-            raise ValueError(
-                f"Unknown macro action {action!r} at step {idx}. "
-                f"Supported: {', '.join(_SUPPORTED_MACRO_ACTIONS)}"
-            )
+            elif action == "click_text":
+                ocr = _find_text_matches(
+                    query=str(step["query"]),
+                    monitor=step.get("monitor"),
+                    region=step.get("region"),
+                    case_sensitive=bool(step.get("case_sensitive", False)),
+                    match_mode=str(step.get("match_mode", "contains")),
+                    min_confidence=float(step.get("min_confidence", 30.0)),
+                    near=step.get("near"),
+                    below_text=step.get("below_text"),
+                    above_text=step.get("above_text"),
+                )
+                occ = int(step.get("occurrence", 0))
+                matches = ocr["matches"]
+                if occ < 0 or occ >= len(matches):
+                    anchor_hint = (
+                        f" (missing anchor: {ocr['anchor_missing']})"
+                        if ocr.get("anchor_missing")
+                        else ""
+                    )
+                    raise ValueError(
+                        f"click_text step {idx} could not find occurrence {occ} for {step['query']!r} "
+                        f"(found {len(matches)} matches){anchor_hint}"
+                    )
+                match = matches[occ]
+                res_str = move_and_click(
+                    x=int(match["x"]),
+                    y=int(match["y"]),
+                    button=str(step.get("button", "left")),
+                    double_click=bool(step.get("double_click", False)),
+                    click_offset=step.get("click_offset"),
+                    target_size=step.get("target_size", match["target_size"]),
+                    fast=bool(step.get("fast", False)),
+                    cadence=step_cadence,
+                )
+                if res_str != ABORTED_MSG:
+                    assert isinstance(res_str, str)
+                    click_data = json.loads(res_str)
+                    click_data["matched"] = match
+                    click_data["total_matches"] = len(matches)
+                    res_str = json.dumps(click_data)
+            elif action == "drag":
+                res_str = drag(
+                    start_x=int(step["start_x"]),
+                    start_y=int(step["start_y"]),
+                    end_x=int(step["end_x"]),
+                    end_y=int(step["end_y"]),
+                    button=str(step.get("button", "left")),
+                    fast=bool(step.get("fast", False)),
+                    cadence=step_cadence,
+                    hold_ms=int(step.get("hold_ms", 60)),
+                )
+            elif action == "type":
+                res_str = type_text(
+                    text=str(step["text"]),
+                    fast=bool(step.get("fast", False)),
+                    cadence=step_cadence,
+                )
+            elif action == "paste":
+                res_str = paste_text(
+                    text=str(step["text"]),
+                    restore_clipboard=bool(step.get("restore_clipboard", False)),
+                )
+            elif action == "key":
+                res_str = press_key(
+                    key=str(step["key"]),
+                    modifiers=str(step.get("modifiers", "")),
+                    repeat=int(step.get("repeat", 1)),
+                )
+            elif action == "hotkey":
+                res_str = hotkey(
+                    modifiers=str(step.get("modifiers", "")),
+                    key=str(step["key"]),
+                    window=str(step.get("window", "activewindow")),
+                )
+            elif action == "scroll":
+                res_str = scroll(
+                    direction=str(step["direction"]),
+                    amount=int(step["amount"]),
+                    x=int(step["x"]) if step.get("x") is not None else None,
+                    y=int(step["y"]) if step.get("y") is not None else None,
+                    fast=bool(step.get("fast", False)),
+                    cadence=step_cadence,
+                )
+            elif action == "sleep":
+                ms = min(max(0, int(step["ms"])), 10000)
+                if _interruptible_sleep(ms / 1000.0):
+                    aborted = True
+                    break
+                res_str = json.dumps({"status": "ok", "slept_ms": ms})
+            elif action == "wait_for":
+                wf_out = _wait_for_impl(
+                    mode=str(step.get("mode", "auto")),
+                    text=step.get("text"),
+                    any_of=step.get("any_of"),
+                    gone=bool(step.get("gone", False)),
+                    timeout_ms=int(step.get("timeout_ms", 4000)),
+                    poll_ms=int(step.get("poll_ms", 200)),
+                    stable_ms=int(step.get("stable_ms", 400)),
+                    change_threshold=float(step.get("change_threshold", 0.002)),
+                    monitor=step.get("monitor"),
+                    region=step.get("region"),
+                    window=step.get("window"),
+                    workspace=step.get("workspace"),
+                    case_sensitive=bool(step.get("case_sensitive", False)),
+                    match_mode=str(step.get("match_mode", "contains")),
+                    min_confidence=float(step.get("min_confidence", 30.0)),
+                    return_screenshot=False,
+                )
+                if wf_out is None:
+                    aborted = True
+                    break
+                wf_dict, _ = wf_out
+                if step.get("fail_on_timeout", False) and wf_dict.get("status") == "timeout":
+                    raise RuntimeError(
+                        f"wait_for step {idx} timed out after {wf_dict['elapsed_ms']}ms"
+                    )
+                res_str = json.dumps(wf_dict)
+            elif action == "switch_workspace":
+                res_str = switch_workspace(
+                    workspace=str(step["workspace"]),
+                    monitor=step.get("monitor"),
+                )
+            elif action == "focus_window":
+                res_str = focus_window(
+                    address=step.get("address"),
+                    window_class=step.get("window_class"),
+                    title=step.get("title"),
+                )
+            else:
+                raise ValueError(
+                    f"Unknown macro action {action!r} at step {idx}. "
+                    f"Supported: {', '.join(_SUPPORTED_MACRO_ACTIONS)}"
+                )
 
-        if res_str == ABORTED_MSG:
-            return ABORTED_MSG
-        assert isinstance(res_str, str)
-        step_results.append({"step": idx, "action": action, "result": json.loads(res_str)})
+            if res_str == ABORTED_MSG:
+                aborted = True
+                break
+            assert isinstance(res_str, str)
+            step_results.append({"step": idx, "action": action, "result": json.loads(res_str)})
 
-    return _maybe_attach_post_screenshot(
-        {
-            "status": "ok",
-            "steps_executed": len(step_results),
-            "results": step_results,
-        },
-        screenshot_after_ms=screenshot_after_ms,
-        monitor=screenshot_monitor,
-        region=screenshot_region,
-        max_width=screenshot_max_width,
-        image_format=screenshot_format,
-        quality=screenshot_quality,
-        grid=screenshot_grid,
-        grid_step=screenshot_grid_step,
-    )
+        if not aborted:
+            result_payload: dict[str, Any] = {
+                "status": "ok",
+                "steps_executed": len(step_results),
+                "results": step_results,
+            }
+            if restore_target is not None:
+                result_payload["workspace_restored"] = {
+                    "monitor": restore_target["monitor"],
+                    "workspace": restore_target["workspace"],
+                }
+            eff_ss_format = (
+                screenshot_format
+                if screenshot_format is not None
+                else (None if screenshot_preset is not None else "jpeg")
+            )
+            post_output = _maybe_attach_post_screenshot(
+                result_payload,
+                screenshot_after_ms=screenshot_after_ms,
+                monitor=screenshot_monitor,
+                region=screenshot_region,
+                max_width=screenshot_max_width,
+                image_format=eff_ss_format,
+                quality=screenshot_quality,
+                grid=screenshot_grid,
+                grid_step=screenshot_grid_step,
+                preset=screenshot_preset,
+            )
+            if post_output == ABORTED_MSG:
+                aborted = True
+    finally:
+        if restore_target is not None and not aborted and not is_stopped():
+            with contextlib.suppress(Exception):
+                if restore_target["multi_monitor"] == "1":
+                    _hypr_dispatch(
+                        f"hl.dsp.focus({{ monitor = {_lua_str(restore_target['monitor'])} }})"
+                    )
+                _hypr_dispatch(
+                    f"hl.dsp.focus({{ workspace = {_lua_str(restore_target['workspace'])} }})"
+                )
+
+    if aborted:
+        return ABORTED_MSG
+    assert post_output is not None
+    return post_output
 
 
 @mcp.tool()
