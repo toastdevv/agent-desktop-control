@@ -2,7 +2,7 @@
 name: hyprland-desktop
 description: >-
   Operational runbook for controlling the Omarchy Quattro (Hyprland/Wayland)
-  desktop using the hyprland-desktop MCP server (v1.7.0). Use when switching
+  desktop using the hyprland-desktop MCP server (v1.7.1). Use when switching
   workspaces, inspecting or focusing windows, capturing screenshots, locating text
   with OCR, running desktop action macros, dragging, or typing/pasting into
   Wayland, terminal, or Chromium/Brave apps.
@@ -58,8 +58,8 @@ Personal app/site guides live outside the installed skill directory at `~/.confi
 - Stop immediately without sending further input if any `hyprland-desktop` tool returns `ABORTED_BY_USER` or `get_desktop_state` reports `agent_stopped: true`.
 - The user can halt control anytime via `SUPER + Y` (`scripts/stop_agent.sh`) or the `toastdevv.agent-desktop-control` Omarchy bar widget, and re-arm via `SUPER + ALT + Y` (`scripts/reset_agent.sh`).
 
-## 6. Tool Signatures (v1.7.0)
-These signatures match the live `hyprland-desktop` v1.7.0 schemas—call tools directly via `call_mcp_tool` without reading `<tool>.json` first unless `server.stale` is `true` or a call fails with an argument/schema error.
+## 6. Tool Signatures (v1.7.1)
+These signatures match the live `hyprland-desktop` v1.7.1 schemas—call tools directly via `call_mcp_tool` without reading `<tool>.json` first unless `server.stale` is `true` or a call fails with an argument/schema error.
 
 ```python
 get_desktop_state()

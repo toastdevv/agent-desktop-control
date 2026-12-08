@@ -145,7 +145,7 @@ If you automate recurring apps or sites (e.g. CAD tools, web math forms, editors
 
 ---
 
-## Available MCP Tools (`v1.7.0`)
+## Available MCP Tools (`v1.7.1`)
 
 | Category | Tools | What They Do |
 |---|---|---|

@@ -1,7 +1,7 @@
 {
   "name": "agent-desktop-control",
   "displayName": "Agent Desktop Control",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "OS-level Hyprland (Wayland) desktop control for Omarchy Quattro via FastMCP, with grim -T inactive-workspace capture, OCR targeting, and a hardware kill-switch.",
   "logo": "assets/logo.svg",
   "author": {

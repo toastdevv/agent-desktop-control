@@ -23,7 +23,7 @@ from fastmcp import FastMCP
 from fastmcp.utilities.types import Image as FastMCPImage
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.7.1"
 SERVER_FILE = Path(__file__).resolve()
 SERVER_STARTED_AT = int(time.time())
 SERVER_LOADED_MTIME = SERVER_FILE.stat().st_mtime

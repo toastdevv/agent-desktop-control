@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "toastdevv.agent-desktop-control",
   "name": "Agent Desktop Control",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "author": "toastdevv",
   "license": "MIT",
   "homepage": "https://github.com/toastdevv/agent-desktop-control",

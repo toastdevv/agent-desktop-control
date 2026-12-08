@@ -2265,6 +2265,8 @@ class TestShellScriptsAndPackagingParity(unittest.TestCase):
             env = os.environ.copy()
             env["HOME"] = str(home_dir)
             env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            env["XDG_DATA_HOME"] = str(tmp_path / "xdg_data")
+            env["XDG_RUNTIME_DIR"] = str(tmp_path / "xdg_rt")
             env["AGENT_CONTROL_VENV_DIR"] = str(venv_dir)
             env["AGENT_CONTROL_RUNTIME_DIR"] = str(rt_dir)
 
