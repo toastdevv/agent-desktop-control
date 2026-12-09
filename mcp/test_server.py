@@ -2412,6 +2412,10 @@ class TestShellScriptsAndPackagingParity(unittest.TestCase):
             self.assertIn("--require-hashes", ln, msg=f"Missing --require-hashes in: {ln}")
             self.assertIn("--no-deps", ln, msg=f"Missing --no-deps in: {ln}")
 
+        pkgbuild_text = (REPO_ROOT / "packaging" / "PKGBUILD").read_text(encoding="utf-8")
+        self.assertNotIn("'SKIP'", pkgbuild_text)
+        self.assertRegex(pkgbuild_text, r"sha256sums=\('[0-9a-f]{64}'\)")
+
 
 class TestSessionLockEnforcement(unittest.TestCase):
     def setUp(self) -> None:

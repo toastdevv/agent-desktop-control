@@ -22,8 +22,8 @@ optdepends=(
 )
 install=agent-desktop-control.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Pin exact archive sha256 with `updpkgsums` after publishing tag v$pkgver.
-sha256sums=('SKIP')
+# SHA-256 verified against the published v$pkgver GitHub tag archive.
+sha256sums=('b0ea8f471283a643554a9679fef4bc348be1ddd460f83c7a19ad0218379bb487')
 
 package() {
   local src_dir="$srcdir/$pkgname-$pkgver"
