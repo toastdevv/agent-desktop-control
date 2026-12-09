@@ -23,7 +23,7 @@ from fastmcp import FastMCP
 from fastmcp.utilities.types import Image as FastMCPImage
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-SERVER_VERSION = "1.7.1"
+SERVER_VERSION = "1.7.2"
 SERVER_FILE = Path(__file__).resolve()
 SERVER_STARTED_AT = int(time.time())
 SERVER_LOADED_MTIME = SERVER_FILE.stat().st_mtime
@@ -50,6 +50,19 @@ STOP_FILE = RUNTIME_DIR / "stop"
 STATE_FILE = RUNTIME_DIR / "state.json"
 PLUGIN_ID = _default_plugin_id()
 ABORTED_MSG = "ABORTED_BY_USER"
+SESSION_LOCKED_MSG = "SESSION_LOCKED"
+SESSION_LOCK_UNVERIFIABLE_MSG = "SESSION_LOCK_UNVERIFIABLE"
+_SUSPENDED_MSGS = frozenset((ABORTED_MSG, SESSION_LOCKED_MSG, SESSION_LOCK_UNVERIFIABLE_MSG))
+SESSION_LOCK_LOGIND_TTL_SEC = 0.10
+_LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
+
+
+class _SessionSuspendedError(RuntimeError):
+    """Internal signal raised when capture is halted mid-operation due to lock/stop."""
+
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
 SAFE_OFFSET_THRESHOLD_PX = 28
 
 _BROWSER_CLASS_KEYWORDS = (
@@ -261,7 +274,8 @@ mcp = FastMCP(
         "scroll_and_capture to inspect tall panes in one call, "
         "find_text or click_text (with region/near/below_text/above_text) to locate targets by OCR, "
         "screenshot(region=..., grid=True, preset='lean') (webp/jpeg) to shrink payloads and read 100px/50px coordinates, "
-        "fast=True or cadence='minimal' for routine bursts, and stop immediately on ABORTED_BY_USER."
+        "fast=True or cadence='minimal' for routine bursts, and stop immediately on "
+        "ABORTED_BY_USER, SESSION_LOCKED, or SESSION_LOCK_UNVERIFIABLE."
     ),
 )
 
@@ -271,25 +285,175 @@ def is_stopped() -> bool:
     return STOP_FILE.exists()
 
 
-def _interruptible_sleep(seconds: float, chunk: float = 0.02) -> bool:
-    """Sleep in small increments, aborting immediately if STOP_FILE appears.
+def _check_hyprland_lock_state() -> tuple[str, str]:
+    """Inspect Hyprland monitor solitaryBlockedBy flags for an active ext-session-lock."""
+    try:
+        raw_monitors = json.loads(_hypr_ipc("j/monitors") or "[]")
+    except Exception as exc:
+        return "unverifiable", f"hyprland_monitors_query_failed:{type(exc).__name__}"
 
-    Returns True if aborted by the kill-switch, False if the sleep completed.
+    if not isinstance(raw_monitors, list) or not raw_monitors:
+        return "unverifiable", "hyprland_no_monitors"
+
+    saw_readable_unlocked = False
+    saw_workspace_blocked = False
+    for mon in raw_monitors:
+        if not isinstance(mon, dict) or "solitaryBlockedBy" not in mon:
+            continue
+        blockers_raw = mon.get("solitaryBlockedBy")
+        if blockers_raw is None:
+            blockers: list[str] = []
+        elif isinstance(blockers_raw, list):
+            blockers = [str(b) for b in blockers_raw]
+        else:
+            continue
+
+        if "LOCK" in blockers:
+            return "locked", "compositor_session_lock"
+        if "WORKSPACE" not in blockers:
+            saw_readable_unlocked = True
+        else:
+            saw_workspace_blocked = True
+
+    if saw_readable_unlocked:
+        return "unlocked", "compositor_unlocked"
+    if saw_workspace_blocked:
+        return "unverifiable", "compositor_workspace_blocked"
+    return "unverifiable", "compositor_lock_field_missing"
+
+
+def _resolve_logind_session_id() -> str:
+    """Resolve the active graphical session ID for loginctl queries."""
+    sid = os.environ.get("XDG_SESSION_ID", "").strip()
+    if sid:
+        return sid
+    try:
+        proc = subprocess.run(
+            ["loginctl", "show-user", str(os.getuid()), "-p", "Display", "--value"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+        if proc.returncode == 0:
+            disp = proc.stdout.strip()
+            if disp:
+                return disp
+    except Exception:
+        pass
+    return "auto"
+
+
+def _check_logind_lock_state() -> tuple[str, str]:
+    """Query systemd-logind for session LockedHint, Active, and State."""
+    sid = _resolve_logind_session_id()
+    try:
+        proc = subprocess.run(
+            ["loginctl", "show-session", sid, "-p", "LockedHint", "-p", "Active", "-p", "State"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+    except Exception as exc:
+        return "unverifiable", f"loginctl_exec_failed:{type(exc).__name__}"
+
+    if proc.returncode != 0:
+        return "unverifiable", f"loginctl_exit_{proc.returncode}"
+
+    props: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip().lower()
+
+    locked_hint = props.get("LockedHint")
+    active = props.get("Active")
+    state = props.get("State")
+    if locked_hint is None or active is None or state is None:
+        return "unverifiable", "loginctl_missing_properties"
+
+    if locked_hint == "yes":
+        return "locked", "logind_locked_hint"
+    if active != "yes" or state != "active":
+        return "locked", f"logind_session_inactive_{state}"
+    if locked_hint != "no":
+        return "unverifiable", f"loginctl_unexpected_locked_hint_{locked_hint}"
+    return "unlocked", "logind_unlocked"
+
+
+def get_session_lock_state(fresh: bool = False) -> dict[str, Any]:
+    """Verify session lock state fail-closed across Hyprland compositor and logind."""
+    global _LOGIND_UNLOCKED_CACHE_UNTIL
+
+    comp_state, comp_reason = _check_hyprland_lock_state()
+
+    now = time.monotonic()
+    if fresh or now >= _LOGIND_UNLOCKED_CACHE_UNTIL:
+        log_state, log_reason = _check_logind_lock_state()
+        if log_state == "unlocked":
+            _LOGIND_UNLOCKED_CACHE_UNTIL = now + SESSION_LOCK_LOGIND_TTL_SEC
+        else:
+            _LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
+    else:
+        log_state, log_reason = "unlocked", "logind_unlocked_cached"
+
+    if comp_state == "locked" or log_state == "locked":
+        overall = "locked"
+        reason = comp_reason if comp_state == "locked" else log_reason
+    elif comp_state == "unverifiable" or log_state == "unverifiable":
+        overall = "unverifiable"
+        reason = comp_reason if comp_state == "unverifiable" else log_reason
+    else:
+        overall = "unlocked"
+        reason = "unlocked"
+
+    return {
+        "state": overall,
+        "locked": overall == "locked",
+        "verified": overall != "unverifiable",
+        "reason": reason,
+        "compositor": {"state": comp_state, "reason": comp_reason},
+        "logind": {"state": log_state, "reason": log_reason},
+    }
+
+
+def _check_suspended(fresh: bool = False, allow_manual_stop: bool = False) -> str | None:
+    """Return suspension reason string if stopped, locked, or unverifiable; else None."""
+    if not allow_manual_stop and is_stopped():
+        return ABORTED_MSG
+    lock = get_session_lock_state(fresh=fresh)
+    if lock["state"] == "locked":
+        return SESSION_LOCKED_MSG
+    if lock["state"] != "unlocked":
+        return SESSION_LOCK_UNVERIFIABLE_MSG
+    return None
+
+
+def _abort_result(allow_manual_stop: bool = False) -> str:
+    """Return the active suspension reason string (kill-switch or session-lock)."""
+    return _check_suspended(fresh=False, allow_manual_stop=allow_manual_stop) or ABORTED_MSG
+
+
+def _interruptible_sleep(seconds: float, chunk: float = 0.02) -> bool:
+    """Sleep in small increments, aborting immediately on kill-switch or session lock.
+
+    Returns True if suspended (kill-switch or locked/unverifiable session), False if completed.
     """
-    if is_stopped():
+    if _check_suspended(fresh=False) is not None:
         return True
     if seconds <= 0:
         return False
 
     deadline = time.monotonic() + seconds
     while True:
-        if is_stopped():
+        if _check_suspended(fresh=False) is not None:
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
         time.sleep(min(chunk, remaining))
-        if is_stopped():
+        if _check_suspended(fresh=False) is not None:
             return True
 
 
@@ -1433,6 +1597,9 @@ def _capture_raw_image(
     # Mode 1: standard monitor / all / global region capture
     if clean_window is None and clean_workspace is None:
         target = resolve_capture_target(monitors, monitor, region)
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        if lock_block is not None:
+            raise _SessionSuspendedError(lock_block)
         proc = _run_cmd(target["grim_args"], binary=True)
         raw_png: bytes = proc.stdout
         with Image.open(io.BytesIO(raw_png)) as img:
@@ -1453,6 +1620,9 @@ def _capture_raw_image(
                 f"unvisited workspace, visit that workspace once first."
             )
 
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        if lock_block is not None:
+            raise _SessionSuspendedError(lock_block)
         pil_img, raw_png = _capture_toplevel_image(ident)
         raw_or_none: bytes | None = raw_png
         at = win.get("at")
@@ -1510,6 +1680,9 @@ def _capture_raw_image(
     )
     if active_mon is not None:
         target = resolve_capture_target(monitors, monitor=active_mon["name"], region=region)
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        if lock_block is not None:
+            raise _SessionSuspendedError(lock_block)
         proc = _run_cmd(target["grim_args"], binary=True)
         raw_png = proc.stdout
         with Image.open(io.BytesIO(raw_png)) as img:
@@ -1539,6 +1712,9 @@ def _capture_raw_image(
                 f"on inactive workspace {clean_workspace!r}. If spawned silently, visit that "
                 f"workspace once first."
             )
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        if lock_block is not None:
+            raise _SessionSuspendedError(lock_block)
         pil_img, raw_png = _capture_toplevel_image(ident)
         raw_or_none = raw_png
         at = win.get("at")
@@ -1625,6 +1801,9 @@ def _capture_raw_image(
     warnings: list[str] = []
     captured_windows: list[dict[str, Any]] = []
     for w in ordered:
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        if lock_block is not None:
+            raise _SessionSuspendedError(lock_block)
         ident = _match_toplevel_identifier(w, toplevels)
         if not ident:
             warnings.append(f"No toplevel handle for {w['address']} ({w['class']!r})")
@@ -2119,15 +2298,22 @@ def _capture_screenshot_parts(
     window: str | None = None,
     workspace: str | None = None,
     preset: str | None = None,
-) -> tuple[FastMCPImage, dict[str, Any]] | None:
+) -> tuple[FastMCPImage, dict[str, Any]] | str:
     """Capture a screenshot, optionally wait, downscale, draw grid, and encode PNG/JPEG/WebP."""
+    pre_block = _check_suspended(fresh=True, allow_manual_stop=not interruptible)
+    if pre_block is not None:
+        return pre_block
+
     if after_ms > 0:
         delay = min(after_ms, 10000) / 1000.0
         if interruptible:
             if _interruptible_sleep(delay):
-                return None
+                return _abort_result()
         else:
             time.sleep(delay)
+        post_block = _check_suspended(fresh=False, allow_manual_stop=not interruptible)
+        if post_block is not None:
+            return post_block
 
     _resolve_screenshot_options(
         max_width=max_width,
@@ -2136,14 +2322,18 @@ def _capture_screenshot_parts(
         preset=preset,
     )
 
-    monitors = get_monitors()
-    img, _, target = _capture_raw_image(
-        monitors=monitors,
-        monitor=monitor,
-        region=region,
-        window=window,
-        workspace=workspace,
-    )
+    try:
+        monitors = get_monitors()
+        img, _, target = _capture_raw_image(
+            monitors=monitors,
+            monitor=monitor,
+            region=region,
+            window=window,
+            workspace=workspace,
+        )
+    except _SessionSuspendedError as exc:
+        return exc.reason_code
+
     return _encode_screenshot_from_pil(
         img=img,
         target=target,
@@ -2185,8 +2375,8 @@ def _maybe_attach_post_screenshot(
         interruptible=True,
         preset=preset,
     )
-    if captured is None:
-        return ABORTED_MSG
+    if isinstance(captured, str):
+        return captured
 
     img_obj, meta = captured
     result_dict["screenshot"] = meta
@@ -2243,8 +2433,8 @@ def screenshot(
         workspace=workspace,
         preset=preset,
     )
-    if captured is None:
-        return ABORTED_MSG
+    if isinstance(captured, str):
+        return captured
     img_obj, metadata = captured
     return [img_obj, json.dumps(metadata, indent=2)]
 
@@ -2269,8 +2459,11 @@ def find_text(
     spatial filters (`region`, `below_text`, `above_text`, and `near=[x, y]` distance sorting),
     and returns JSON matches with x, y, bbox, target_size, contrast, and likely_disabled hints.
     """
-    return json.dumps(
-        _find_text_matches(
+    pre_block = _check_suspended(fresh=True, allow_manual_stop=True)
+    if pre_block is not None:
+        return pre_block
+    try:
+        res = _find_text_matches(
             query=query,
             monitor=monitor,
             region=region,
@@ -2282,20 +2475,22 @@ def find_text(
             near=near,
             below_text=below_text,
             above_text=above_text,
-        ),
-        indent=2,
-    )
+        )
+    except _SessionSuspendedError as exc:
+        return exc.reason_code
+    return json.dumps(res, indent=2)
 
 
-def _move_cursor_path(path: list[tuple[int, int, float]]) -> bool:
-    """Move cursor along a path via Hyprland IPC; returns True if aborted by kill-switch."""
+def _move_cursor_path(path: list[tuple[int, int, float]]) -> str | None:
+    """Move cursor along a path via Hyprland IPC; returns suspension reason or None."""
     for px, py, dt in path:
-        if is_stopped():
-            return True
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _hypr_dispatch(f"hl.dsp.cursor.move({{ x = {px}, y = {py} }})")
         if _interruptible_sleep(dt):
-            return True
-    return False
+            return _abort_result()
+    return None
 
 
 @mcp.tool(output_schema=None)
@@ -2331,10 +2526,11 @@ def move_and_click(
         screenshot_max_width: Max width for the attached screenshot (default 1280).
         screenshot_grid: Overlay coordinate grid on the attached screenshot.
 
-    Checks STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before starting and before every step of the movement loop.
+    Checks STOP_FILE and session lock state before starting and before every step of the movement loop.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     mode = resolve_cadence(cadence, fast)
     btn_key = button.strip().lower()
@@ -2353,8 +2549,9 @@ def move_and_click(
     detail = f"{'Double-click' if double_click else 'Click'} {btn_key} @ ({target_x}, {target_y})"
 
     with _active_action("move_and_click", detail, monitor=target_mon):
-        if _move_cursor_path(path):
-            return ABORTED_MSG
+        move_err = _move_cursor_path(path)
+        if move_err is not None:
+            return move_err
 
         if mode == "minimal":
             pre_click_pause = random.uniform(0.010, 0.020)
@@ -2363,10 +2560,11 @@ def move_and_click(
         else:
             pre_click_pause = random.uniform(0.080, 0.200)
         if _interruptible_sleep(pre_click_pause):
-            return ABORTED_MSG
+            return _abort_result()
 
-        if is_stopped():
-            return ABORTED_MSG
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _run_cmd(["ydotool", "click", btn_code])
 
         if double_click:
@@ -2377,9 +2575,10 @@ def move_and_click(
             else:
                 dbl_pause = random.uniform(0.065, 0.130)
             if _interruptible_sleep(dbl_pause):
-                return ABORTED_MSG
-            if is_stopped():
-                return ABORTED_MSG
+                return _abort_result()
+            reason = _check_suspended(fresh=False)
+            if reason is not None:
+                return reason
             _run_cmd(["ydotool", "click", btn_code])
 
     result_dict: dict[str, Any] = {
@@ -2422,10 +2621,11 @@ def drag(
 ) -> str | list[Any]:
     """Drag from (start_x, start_y) to (end_x, end_y) holding a mouse button safely via ydotool.
 
-    Wraps the held mouse button in try/finally so STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) or errors always release it.
+    Wraps the held mouse button in try/finally so kill-switch abort, session lock, or errors always release it.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     mode = resolve_cadence(cadence, fast)
     btn_key = button.strip().lower()
@@ -2440,38 +2640,44 @@ def drag(
     target_mon = _try_monitor_at_point(end_x, end_y)
     detail = f"Drag {btn_key} ({start_x},{start_y})->({end_x},{end_y})"
 
-    aborted = False
+    abort_reason: str | None = None
     button_held = False
     with _active_action("drag", detail, monitor=target_mon):
-        if _move_cursor_path(approach_path):
-            return ABORTED_MSG
+        move_err = _move_cursor_path(approach_path)
+        if move_err is not None:
+            return move_err
 
         settle = (
             random.uniform(0.015, 0.030)
             if mode == "minimal"
             else (random.uniform(0.025, 0.045) if mode == "fast" else random.uniform(0.050, 0.090))
         )
-        if _interruptible_sleep(settle) or is_stopped():
-            return ABORTED_MSG
+        if _interruptible_sleep(settle):
+            return _abort_result()
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
 
         _run_cmd(["ydotool", "click", down_code])
         button_held = True
         try:
             hold_sec = min(max(0, int(hold_ms)), 1000) / 1000.0
             if _interruptible_sleep(hold_sec):
-                aborted = True
-            elif _move_cursor_path(drag_path):
-                aborted = True
+                abort_reason = _abort_result()
             else:
-                pre_release = random.uniform(0.015, 0.030) if mode == "minimal" else random.uniform(0.025, 0.050)
-                if _interruptible_sleep(pre_release):
-                    aborted = True
+                drag_err = _move_cursor_path(drag_path)
+                if drag_err is not None:
+                    abort_reason = drag_err
+                else:
+                    pre_release = random.uniform(0.015, 0.030) if mode == "minimal" else random.uniform(0.025, 0.050)
+                    if _interruptible_sleep(pre_release):
+                        abort_reason = _abort_result()
         finally:
             if button_held:
                 _run_cmd(["ydotool", "click", up_code], check=False)
 
-    if aborted:
-        return ABORTED_MSG
+    if abort_reason is not None:
+        return abort_reason
 
     return _maybe_attach_post_screenshot(
         {
@@ -2497,19 +2703,21 @@ def drag(
 def type_text(text: str, fast: bool = False, cadence: str | None = None) -> str:
     """Type text character-by-character via ydotool uinput (wtype fallback for non-ASCII).
 
-    Bypasses Wayland virtual-keyboard / fcitx5 punctuation drops while preserving
-    STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) checks before every character. Supports cadence='human'|'fast'|'minimal'.
+    Bypasses Wayland virtual-keyboard / fcitx5 punctuation drops while checking
+    STOP_FILE and session lock state before every character. Supports cadence='human'|'fast'|'minimal'.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     mode = resolve_cadence(cadence, fast)
     total = len(text)
     detail = f"Typing {total} char{'s' if total != 1 else ''}"
     with _active_action("type_text", detail):
         for idx, ch in enumerate(text):
-            if is_stopped():
-                return ABORTED_MSG
+            reason = _check_suspended(fresh=False)
+            if reason is not None:
+                return reason
 
             if ch in ("\n", "\r"):
                 _run_cmd(["ydotool", "key", "28:1", "28:0"])
@@ -2533,7 +2741,7 @@ def type_text(text: str, fast: bool = False, cadence: str | None = None) -> str:
                     if ch == " " and random.random() < 0.35:
                         delay += random.uniform(0.090, 0.240)
                 if _interruptible_sleep(delay):
-                    return ABORTED_MSG
+                    return _abort_result()
 
     return json.dumps(
         {
@@ -2551,8 +2759,9 @@ def paste_text(text: str, restore_clipboard: bool = False) -> str:
 
     Automatically uses Ctrl+Shift+V inside terminal windows and Ctrl+V elsewhere.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     previous_clipboard: str | None = None
     if restore_clipboard:
@@ -2570,20 +2779,25 @@ def paste_text(text: str, restore_clipboard: bool = False) -> str:
 
     detail = f"Pasting {len(text)} char{'s' if len(text) != 1 else ''}"
     with _active_action("paste_text", detail):
-        if is_stopped():
-            return ABORTED_MSG
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _wl_copy(text)
 
         if _interruptible_sleep(0.04):
-            return ABORTED_MSG
-        if is_stopped():
-            return ABORTED_MSG
+            return _abort_result()
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
 
         _run_cmd(paste_cmd)
 
         if restore_clipboard and previous_clipboard is not None:
             if _interruptible_sleep(0.06):
-                return ABORTED_MSG
+                return _abort_result()
+            reason = _check_suspended(fresh=False)
+            if reason is not None:
+                return reason
             _wl_copy(previous_clipboard)
 
     return json.dumps(
@@ -2603,8 +2817,9 @@ def press_key(key: str, modifiers: str = "", repeat: int = 1) -> str:
     Supports navigation/editing/punctuation names like Home, End, Delete, BackSpace,
     Return, Tab, Escape, minus, KP_Subtract, period, F1-F12, and letters/digits.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
     if repeat < 1:
         raise ValueError("repeat must be >= 1")
 
@@ -2627,12 +2842,13 @@ def press_key(key: str, modifiers: str = "", repeat: int = 1) -> str:
 
     with _active_action("press_key", detail):
         for idx in range(repeat):
-            if is_stopped():
-                return ABORTED_MSG
+            reason = _check_suspended(fresh=False)
+            if reason is not None:
+                return reason
             _run_cmd(cmd)
             if idx < repeat - 1:
                 if _interruptible_sleep(random.uniform(0.040, 0.090)):
-                    return ABORTED_MSG
+                    return _abort_result()
 
     return json.dumps(
         {
@@ -2650,10 +2866,11 @@ def press_key(key: str, modifiers: str = "", repeat: int = 1) -> str:
 def hotkey(modifiers: str, key: str, window: str = "activewindow") -> str:
     """Send a keybind chord reliably via ydotool key (activewindow) or Hyprland send_key_state.
 
-    Checks STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before dispatching.
+    Checks STOP_FILE and session lock state before dispatching.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     clean_key = key.strip()
     if not clean_key:
@@ -2669,8 +2886,9 @@ def hotkey(modifiers: str, key: str, window: str = "activewindow") -> str:
         if key_code is not None and mod_codes is not None:
             cmd = build_ydotool_key_args(key_code, mod_codes)
             with _active_action("hotkey", detail):
-                if is_stopped():
-                    return ABORTED_MSG
+                reason = _check_suspended(fresh=False)
+                if reason is not None:
+                    return reason
                 _run_cmd(cmd)
             return json.dumps(
                 {
@@ -2690,12 +2908,13 @@ def hotkey(modifiers: str, key: str, window: str = "activewindow") -> str:
     up_expr = f"hl.dsp.send_key_state({{ {', '.join(base_fields)}, state = \"up\" }})"
 
     with _active_action("hotkey", detail):
-        if is_stopped():
-            return ABORTED_MSG
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _hypr_dispatch(down_expr)
         try:
             if _interruptible_sleep(0.04):
-                return ABORTED_MSG
+                return _abort_result()
         finally:
             with contextlib.suppress(Exception):
                 _hypr_dispatch(up_expr)
@@ -2730,8 +2949,9 @@ def scroll(
     intended pane receives wheel events without changing focus or triggering controls.
     Use cadence='minimal' for deterministic single-burst scrolling.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     if (x is None) != (y is None):
         raise ValueError("x and y must be provided together")
@@ -2751,19 +2971,21 @@ def scroll(
     with _active_action("scroll", detail, monitor=target_mon):
         if x is not None and y is not None:
             path = generate_bezier_path(_read_cursor_pos(), (int(x), int(y)), cadence=mode)
-            if _move_cursor_path(path):
-                return ABORTED_MSG
+            move_err = _move_cursor_path(path)
+            if move_err is not None:
+                return move_err
             hover_settle = (
                 random.uniform(0.010, 0.020)
                 if mode == "minimal"
                 else (random.uniform(0.020, 0.035) if mode == "fast" else random.uniform(0.035, 0.065))
             )
             if _interruptible_sleep(hover_settle):
-                return ABORTED_MSG
+                return _abort_result()
 
         for idx, chunk in enumerate(chunks):
-            if is_stopped():
-                return ABORTED_MSG
+            reason = _check_suspended(fresh=False)
+            if reason is not None:
+                return reason
             _run_cmd(["ydotool", "mousemove", "--wheel", "--", str(dx * chunk), str(dy * chunk)])
             if idx < len(chunks) - 1:
                 inter_delay = (
@@ -2772,7 +2994,7 @@ def scroll(
                     else random.uniform(0.035, 0.115)
                 )
                 if _interruptible_sleep(inter_delay):
-                    return ABORTED_MSG
+                    return _abort_result()
 
     return _maybe_attach_post_screenshot(
         {
@@ -2821,8 +3043,9 @@ def scroll_and_capture(
     scrolls `steps` times by `amount`, stops early when the pane hits its scroll boundary
     (`stop_when_unchanged=True`), and optionally stitches frames into one tall composite image.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     if (x is None) != (y is None):
         raise ValueError("x and y must be provided together")
@@ -2863,11 +3086,12 @@ def scroll_and_capture(
     executed_scrolls = 0
     stopped_early = False
 
-    def _run_scroll_burst(step_dx: int, step_dy: int) -> bool:
+    def _run_scroll_burst(step_dx: int, step_dy: int) -> str | None:
         chunks = plan_scroll_chunks(amt, cadence=mode)
         for c_idx, chunk in enumerate(chunks):
-            if is_stopped():
-                return True
+            reason = _check_suspended(fresh=False)
+            if reason is not None:
+                return reason
             _run_cmd(["ydotool", "mousemove", "--wheel", "--", str(step_dx * chunk), str(step_dy * chunk)])
             if c_idx < len(chunks) - 1:
                 inter_delay = (
@@ -2876,56 +3100,64 @@ def scroll_and_capture(
                     else random.uniform(0.035, 0.115)
                 )
                 if _interruptible_sleep(inter_delay):
-                    return True
-        return False
+                    return _abort_result()
+        return None
 
     with _active_action("scroll_and_capture", detail, monitor=target_mon):
-        if x is not None and y is not None:
-            path = generate_bezier_path(_read_cursor_pos(), (int(x), int(y)), cadence=mode)
-            if _move_cursor_path(path):
-                return ABORTED_MSG
-            hover_settle = (
-                random.uniform(0.010, 0.020)
-                if mode == "minimal"
-                else (random.uniform(0.020, 0.035) if mode == "fast" else random.uniform(0.035, 0.065))
-            )
-            if _interruptible_sleep(hover_settle):
-                return ABORTED_MSG
+        try:
+            if x is not None and y is not None:
+                path = generate_bezier_path(_read_cursor_pos(), (int(x), int(y)), cadence=mode)
+                move_err = _move_cursor_path(path)
+                if move_err is not None:
+                    return move_err
+                hover_settle = (
+                    random.uniform(0.010, 0.020)
+                    if mode == "minimal"
+                    else (random.uniform(0.020, 0.035) if mode == "fast" else random.uniform(0.035, 0.065))
+                )
+                if _interruptible_sleep(hover_settle):
+                    return _abort_result()
 
-        if include_initial:
-            if is_stopped():
-                return ABORTED_MSG
-            mons_0 = get_monitors()
-            pil_0, _, tgt_0 = _capture_raw_image(monitors=mons_0, monitor=monitor, region=region)
-            frames.append((pil_0, tgt_0, mons_0, 0))
+            if include_initial:
+                reason = _check_suspended(fresh=False)
+                if reason is not None:
+                    return reason
+                mons_0 = get_monitors()
+                pil_0, _, tgt_0 = _capture_raw_image(monitors=mons_0, monitor=monitor, region=region)
+                frames.append((pil_0, tgt_0, mons_0, 0))
 
-        prev_img: Image.Image | None = frames[-1][0] if frames else None
-        for step_idx in range(1, n_steps + 1):
-            if _run_scroll_burst(dx, dy):
-                return ABORTED_MSG
-            executed_scrolls += 1
-            if settle > 0 and _interruptible_sleep(settle / 1000.0):
-                return ABORTED_MSG
-            if is_stopped():
-                return ABORTED_MSG
+            prev_img: Image.Image | None = frames[-1][0] if frames else None
+            for step_idx in range(1, n_steps + 1):
+                burst_err = _run_scroll_burst(dx, dy)
+                if burst_err is not None:
+                    return burst_err
+                executed_scrolls += 1
+                if settle > 0 and _interruptible_sleep(settle / 1000.0):
+                    return _abort_result()
+                reason = _check_suspended(fresh=False)
+                if reason is not None:
+                    return reason
 
-            mons_i = get_monitors()
-            pil_i, _, tgt_i = _capture_raw_image(monitors=mons_i, monitor=monitor, region=region)
-            if prev_img is not None:
-                diff = _image_diff_ratio(prev_img, pil_i)
-                step_diffs.append(round(diff, 6))
-                if stop_when_unchanged and diff < thresh:
-                    stopped_early = True
-                    break
-            frames.append((pil_i, tgt_i, mons_i, step_idx))
-            prev_img = pil_i
+                mons_i = get_monitors()
+                pil_i, _, tgt_i = _capture_raw_image(monitors=mons_i, monitor=monitor, region=region)
+                if prev_img is not None:
+                    diff = _image_diff_ratio(prev_img, pil_i)
+                    step_diffs.append(round(diff, 6))
+                    if stop_when_unchanged and diff < thresh:
+                        stopped_early = True
+                        break
+                frames.append((pil_i, tgt_i, mons_i, step_idx))
+                prev_img = pil_i
 
-        if return_to_start and executed_scrolls > 0:
-            for r_idx in range(executed_scrolls):
-                if _run_scroll_burst(odx, ody):
-                    return ABORTED_MSG
-                if r_idx < executed_scrolls - 1 and _interruptible_sleep(0.03):
-                    return ABORTED_MSG
+            if return_to_start and executed_scrolls > 0:
+                for r_idx in range(executed_scrolls):
+                    burst_err = _run_scroll_burst(odx, ody)
+                    if burst_err is not None:
+                        return burst_err
+                    if r_idx < executed_scrolls - 1 and _interruptible_sleep(0.03):
+                        return _abort_result()
+        except _SessionSuspendedError as exc:
+            return exc.reason_code
 
     step = max(25, int(grid_step))
     if not stitch:
@@ -3073,10 +3305,11 @@ def _wait_for_impl(
     screenshot_grid: bool = False,
     screenshot_grid_step: int = 100,
     screenshot_preset: str | None = None,
-) -> tuple[dict[str, Any], FastMCPImage | None] | None:
-    """Poll locally for OCR text, pixel change, or UI settle; returns None if aborted."""
-    if is_stopped():
-        return None
+) -> tuple[dict[str, Any], FastMCPImage | None] | str:
+    """Poll locally for OCR text, pixel change, or UI settle; returns suspension reason string if halted/locked."""
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     raw_mode = mode.strip().lower()
     if raw_mode not in ("auto", "text", "change", "stable", "change_then_stable"):
@@ -3140,19 +3373,23 @@ def _wait_for_impl(
     timed_out = False
 
     while True:
-        if is_stopped():
-            return None
+        poll_block = _check_suspended(fresh=False)
+        if poll_block is not None:
+            return poll_block
         polls += 1
         now = time.monotonic()
 
-        mons = get_monitors()
-        pil_img, raw_png, tgt = _capture_raw_image(
-            monitors=mons,
-            monitor=monitor,
-            region=region,
-            window=window,
-            workspace=workspace,
-        )
+        try:
+            mons = get_monitors()
+            pil_img, raw_png, tgt = _capture_raw_image(
+                monitors=mons,
+                monitor=monitor,
+                region=region,
+                window=window,
+                workspace=workspace,
+            )
+        except _SessionSuspendedError as exc:
+            return exc.reason_code
         latest_img, latest_tgt, latest_mons = pil_img, tgt, mons
 
         done = False
@@ -3240,7 +3477,7 @@ def _wait_for_impl(
             timed_out = True
             break
         if _interruptible_sleep(min(eff_poll_ms / 1000.0, remaining)):
-            return None
+            return _abort_result()
 
     elapsed_ms = max(0, round((time.monotonic() - start_t) * 1000))
     result: dict[str, Any] = {
@@ -3338,8 +3575,8 @@ def wait_for(
         screenshot_grid_step=screenshot_grid_step,
         screenshot_preset=screenshot_preset,
     )
-    if out is None:
-        return ABORTED_MSG
+    if isinstance(out, str):
+        return out
     result, img_obj = out
     if img_obj is not None:
         return [img_obj, json.dumps(result, indent=2)]
@@ -3369,8 +3606,9 @@ def click_and_type(
 
     Reduces multi-step form entry from 3-5 MCP round-trips into one interruptible call.
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     mode = resolve_cadence(cadence, fast)
     click_res = move_and_click(
@@ -3382,8 +3620,8 @@ def click_and_type(
         target_size=target_size,
         cadence=mode,
     )
-    if click_res == ABORTED_MSG:
-        return ABORTED_MSG
+    if click_res in _SUSPENDED_MSGS:
+        return click_res
 
     assert isinstance(click_res, str)
     settle_pause = (
@@ -3392,23 +3630,25 @@ def click_and_type(
         else (random.uniform(0.025, 0.050) if mode == "fast" else random.uniform(0.050, 0.090))
     )
     if _interruptible_sleep(settle_pause):
-        return ABORTED_MSG
+        return _abort_result()
 
     if clear_existing:
-        if is_stopped():
-            return ABORTED_MSG
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _run_cmd(build_ydotool_key_args(_KEY_CODES["a"], [_MOD_CODES["CTRL"]]))
         if _interruptible_sleep(random.uniform(0.015, 0.030) if mode == "minimal" else random.uniform(0.030, 0.060)):
-            return ABORTED_MSG
-        if is_stopped():
-            return ABORTED_MSG
+            return _abort_result()
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _run_cmd(build_ydotool_key_args(_KEY_CODES["backspace"], []))
         if _interruptible_sleep(random.uniform(0.015, 0.030) if mode == "minimal" else random.uniform(0.030, 0.060)):
-            return ABORTED_MSG
+            return _abort_result()
 
     text_res = paste_text(text) if use_paste else type_text(text, cadence=mode)
-    if text_res == ABORTED_MSG:
-        return ABORTED_MSG
+    if text_res in _SUSPENDED_MSGS:
+        return text_res
 
     if submit:
         submit_pause = (
@@ -3417,9 +3657,10 @@ def click_and_type(
             else (random.uniform(0.025, 0.050) if mode == "fast" else random.uniform(0.035, 0.075))
         )
         if _interruptible_sleep(submit_pause):
-            return ABORTED_MSG
-        if is_stopped():
-            return ABORTED_MSG
+            return _abort_result()
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _run_cmd(build_ydotool_key_args(_KEY_CODES["enter"], []))
 
     return _maybe_attach_post_screenshot(
@@ -3490,10 +3731,11 @@ def run_actions(
 
     Set `restore_workspace=True` to snapshot the active workspace/monitor before running, capture any
     post-action verification screenshot on the target workspace, and automatically restore the user's
-    original workspace/monitor afterward (skipped if halted via kill-switch).
+    original workspace/monitor afterward (skipped if halted via kill-switch or session lock).
     """
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
     if not isinstance(steps, list) or not steps:
         raise ValueError("steps must be a non-empty list of action objects")
     if default_cadence is not None:
@@ -3512,13 +3754,14 @@ def run_actions(
             }
 
     step_results: list[dict[str, Any]] = []
-    aborted = False
+    abort_reason: str | None = None
     post_output: str | list[Any] | None = None
 
     try:
         for idx, step in enumerate(steps):
-            if is_stopped():
-                aborted = True
+            step_block = _check_suspended(fresh=False)
+            if step_block is not None:
+                abort_reason = step_block
                 break
             if not isinstance(step, dict) or not step.get("action"):
                 raise ValueError(f"Step {idx} must be an object with an 'action' field")
@@ -3538,17 +3781,21 @@ def run_actions(
                     cadence=step_cadence,
                 )
             elif action == "click_text":
-                ocr = _find_text_matches(
-                    query=str(step["query"]),
-                    monitor=step.get("monitor"),
-                    region=step.get("region"),
-                    case_sensitive=bool(step.get("case_sensitive", False)),
-                    match_mode=str(step.get("match_mode", "contains")),
-                    min_confidence=float(step.get("min_confidence", 30.0)),
-                    near=step.get("near"),
-                    below_text=step.get("below_text"),
-                    above_text=step.get("above_text"),
-                )
+                try:
+                    ocr = _find_text_matches(
+                        query=str(step["query"]),
+                        monitor=step.get("monitor"),
+                        region=step.get("region"),
+                        case_sensitive=bool(step.get("case_sensitive", False)),
+                        match_mode=str(step.get("match_mode", "contains")),
+                        min_confidence=float(step.get("min_confidence", 30.0)),
+                        near=step.get("near"),
+                        below_text=step.get("below_text"),
+                        above_text=step.get("above_text"),
+                    )
+                except _SessionSuspendedError as exc:
+                    abort_reason = exc.reason_code
+                    break
                 occ = int(step.get("occurrence", 0))
                 matches = ocr["matches"]
                 if occ < 0 or occ >= len(matches):
@@ -3572,7 +3819,7 @@ def run_actions(
                     fast=bool(step.get("fast", False)),
                     cadence=step_cadence,
                 )
-                if res_str != ABORTED_MSG:
+                if res_str not in _SUSPENDED_MSGS:
                     assert isinstance(res_str, str)
                     click_data = json.loads(res_str)
                     click_data["matched"] = match
@@ -3624,7 +3871,7 @@ def run_actions(
             elif action == "sleep":
                 ms = min(max(0, int(step["ms"])), 10000)
                 if _interruptible_sleep(ms / 1000.0):
-                    aborted = True
+                    abort_reason = _abort_result()
                     break
                 res_str = json.dumps({"status": "ok", "slept_ms": ms})
             elif action == "wait_for":
@@ -3646,8 +3893,8 @@ def run_actions(
                     min_confidence=float(step.get("min_confidence", 30.0)),
                     return_screenshot=False,
                 )
-                if wf_out is None:
-                    aborted = True
+                if isinstance(wf_out, str):
+                    abort_reason = wf_out
                     break
                 wf_dict, _ = wf_out
                 if step.get("fail_on_timeout", False) and wf_dict.get("status") == "timeout":
@@ -3672,13 +3919,13 @@ def run_actions(
                     f"Supported: {', '.join(_SUPPORTED_MACRO_ACTIONS)}"
                 )
 
-            if res_str == ABORTED_MSG:
-                aborted = True
+            if isinstance(res_str, str) and res_str in _SUSPENDED_MSGS:
+                abort_reason = res_str
                 break
             assert isinstance(res_str, str)
             step_results.append({"step": idx, "action": action, "result": json.loads(res_str)})
 
-        if not aborted:
+        if abort_reason is None:
             result_payload: dict[str, Any] = {
                 "status": "ok",
                 "steps_executed": len(step_results),
@@ -3706,10 +3953,10 @@ def run_actions(
                 grid_step=screenshot_grid_step,
                 preset=screenshot_preset,
             )
-            if post_output == ABORTED_MSG:
-                aborted = True
+            if isinstance(post_output, str) and post_output in _SUSPENDED_MSGS:
+                abort_reason = post_output
     finally:
-        if restore_target is not None and not aborted and not is_stopped():
+        if restore_target is not None and abort_reason is None and _check_suspended(fresh=False) is None:
             with contextlib.suppress(Exception):
                 if restore_target["multi_monitor"] == "1":
                     _hypr_dispatch(
@@ -3719,15 +3966,15 @@ def run_actions(
                     f"hl.dsp.focus({{ workspace = {_lua_str(restore_target['workspace'])} }})"
                 )
 
-    if aborted:
-        return ABORTED_MSG
+    if abort_reason is not None:
+        return abort_reason
     assert post_output is not None
     return post_output
 
 
 @mcp.tool()
 def get_desktop_state() -> str:
-    """Return active window metadata, cursor coordinates, monitor geometry, stop state, and server staleness."""
+    """Return active window metadata, cursor coordinates, monitor geometry, stop/lock state, and server staleness."""
     win_raw = json.loads(_hypr_ipc("j/activewindow") or "{}")
     if not isinstance(win_raw, dict):
         win_raw = {}
@@ -3735,6 +3982,7 @@ def get_desktop_state() -> str:
     cursor_x, cursor_y = _read_cursor_pos()
     monitors = get_monitors()
     cursor_mon = monitor_at_point(monitors, cursor_x, cursor_y)
+    session_lock = get_session_lock_state(fresh=True)
 
     ws = win_raw.get("workspace")
     ws_name = ws.get("name") if isinstance(ws, dict) else ws
@@ -3743,6 +3991,13 @@ def get_desktop_state() -> str:
         disk_mtime = SERVER_FILE.stat().st_mtime
     except OSError:
         disk_mtime = SERVER_LOADED_MTIME
+
+    if is_stopped():
+        overall_status = "halted"
+    elif session_lock["state"] != "unlocked":
+        overall_status = "locked"
+    else:
+        overall_status = "armed"
 
     state = {
         "active_window": {
@@ -3764,7 +4019,8 @@ def get_desktop_state() -> str:
         },
         "monitors": monitors,
         "agent_stopped": is_stopped(),
-        "status": "halted" if is_stopped() else "armed",
+        "session_lock": session_lock,
+        "status": overall_status,
         "server": {
             "version": SERVER_VERSION,
             "pid": os.getpid(),
@@ -3820,8 +4076,9 @@ def list_windows() -> str:
 @mcp.tool()
 def switch_workspace(workspace: str, monitor: str | None = None) -> str:
     """Switch Hyprland focus to the given workspace (and optional monitor) via Lua IPC."""
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     target_ws = str(workspace).strip()
     if not target_ws:
@@ -3831,10 +4088,14 @@ def switch_workspace(workspace: str, monitor: str | None = None) -> str:
     detail = f"Workspace {target_ws}" + (f" ({target_mon})" if target_mon else "")
 
     with _active_action("switch_workspace", detail, monitor=target_mon):
-        if is_stopped():
-            return ABORTED_MSG
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         if target_mon:
             _hypr_dispatch(f"hl.dsp.focus({{ monitor = {_lua_str(target_mon)} }})")
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _hypr_dispatch(f"hl.dsp.focus({{ workspace = {_lua_str(target_ws)} }})")
 
     monitors = get_monitors()
@@ -3856,8 +4117,9 @@ def focus_window(
     title: str | None = None,
 ) -> str:
     """Focus an open Hyprland window by address, class substring, or title substring."""
-    if is_stopped():
-        return ABORTED_MSG
+    pre_block = _check_suspended(fresh=True)
+    if pre_block is not None:
+        return pre_block
 
     clean_addr = (address or "").strip()
     clean_class = (window_class or "").strip().lower()
@@ -3897,8 +4159,9 @@ def focus_window(
     selector = f"address:{raw_addr}"
 
     with _active_action("focus_window", f"Focus {target['class'] or raw_addr}"):
-        if is_stopped():
-            return ABORTED_MSG
+        reason = _check_suspended(fresh=False)
+        if reason is not None:
+            return reason
         _hypr_dispatch(f"hl.dsp.focus({{ window = {_lua_str(selector)} }})")
 
     return json.dumps({"status": "ok", "focused": target}, indent=2)

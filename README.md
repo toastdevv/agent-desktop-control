@@ -16,7 +16,7 @@ Watch the agent open Omawrite on a clear workspace and type `"Hello from Gemini!
 
 ## Why Use It?
 
-- **Instant Hardware Kill-Switch (`SUPER + Y`):** Bound with `{ locked = true }` so it works even when your screen is locked. Engaging the kill-switch creates a runtime lockfile, terminates active `ydotool`/`wtype` input processes, guarantees mouse button release on drags, and aborts any running MCP input call with `ABORTED_BY_USER`.
+- **Instant Hardware Kill-Switch (`SUPER + Y`) & Fail-Closed Session Lock:** Bound with `{ locked = true }` so the manual kill-switch works even when your screen is locked. Engaging it creates a runtime lockfile, terminates active `ydotool`/`wtype` input processes, guarantees mouse button release on drags, and aborts any running MCP input call with `ABORTED_BY_USER`. Independently, `mcp/server.py` verifies both Hyprland's compositor lock state (`solitaryBlockedBy`) and `loginctl` (`LockedHint`, `Active`, `State`) before and throughout every input and capture operation — immediately suspending with `SESSION_LOCKED` or `SESSION_LOCK_UNVERIFIABLE` (including mid-operation) if the session locks or lock state cannot be verified.
 - **Native Omarchy Quattro Bar Widget:** Event-driven updates via `omarchy-shell` IPC (zero background polling when idle). Left-click opens a status & control popup; right-click toggles Halt/Arm immediately.
 - **Background Workspace Capture (`grim -T`):** Inspect windows or OCR text on inactive workspaces without switching focus or interrupting your active work.
 - **OCR Targeting & Single-Turn Macros:** Locate UI elements by visible text (`find_text`, `click_text` via `tesseract`) and batch multi-step click/drag/type/key/scroll sequences (`run_actions`) with optional verification screenshots and coordinate grids.
@@ -34,6 +34,7 @@ This plugin gives AI agents direct OS-level pointer, keyboard, and window contro
 
 - **Human supervision is required:** Always monitor the agent while it is controlling your desktop, and avoid running unattended sessions or exposing sensitive accounts, credentials, or irreversible actions.
 - **Reclaim control at any time:** You can halt the agent immediately via `SUPER + Y` (works even while locked) or by right-clicking the top-bar widget. The kill-switch terminates active input processes and aborts in-flight MCP input calls, but it is a safeguard rather than a replacement for active oversight.
+- **Session lock suspends input & capture:** All desktop input, OCR, and screenshot tools fail closed whenever the Hyprland/logind session is locked or lock state cannot be verified, halting in-progress actions and releasing held buttons/keys.
 - **User responsibility:** You are solely responsible for the actions executed on your system through this plugin. Use it at your own discretion and review what the agent is doing as it runs.
 
 ---
@@ -145,7 +146,7 @@ If you automate recurring apps or sites (e.g. CAD tools, web math forms, editors
 
 ---
 
-## Available MCP Tools (`v1.7.1`)
+## Available MCP Tools (`v1.7.2`)
 
 | Category | Tools | What They Do |
 |---|---|---|

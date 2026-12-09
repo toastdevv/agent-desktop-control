@@ -48,6 +48,7 @@ SAMPLE_MONITORS_RAW = [
         "scale": 1.0,
         "transform": 0,
         "focused": False,
+        "solitaryBlockedBy": ["WINDOWED"],
         "activeWorkspace": {"id": 1, "name": "1"},
     },
     {
@@ -60,6 +61,7 @@ SAMPLE_MONITORS_RAW = [
         "scale": 1.0,
         "transform": 0,
         "focused": True,
+        "solitaryBlockedBy": ["WINDOWED"],
         "activeWorkspace": {"id": 2, "name": "2"},
     },
 ]
@@ -414,12 +416,23 @@ class TestToolsWithMocks(unittest.TestCase):
         self.stop_file = Path(self.tmp_dir.name) / "stop"
         self.state_file = Path(self.tmp_dir.name) / "state.json"
 
+        server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
         self.patches = [
             mock.patch.object(server, "STOP_FILE", self.stop_file),
             mock.patch.object(server, "STATE_FILE", self.state_file),
             mock.patch.object(server, "_hypr_socket_path", return_value=None),
             mock.patch.object(server, "_notify_shell"),
             mock.patch.object(server.time, "sleep"),
+            mock.patch.object(
+                server,
+                "_check_hyprland_lock_state",
+                return_value=("unlocked", "compositor_unlocked"),
+            ),
+            mock.patch.object(
+                server,
+                "_check_logind_lock_state",
+                return_value=("unlocked", "logind_unlocked"),
+            ),
         ]
         for p in self.patches:
             p.start()
@@ -1892,8 +1905,14 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                     "list_foreign_toplevels",
                     return_value=[{"identifier": "id-aaa", "app_id": "antigravity", "title": "Antigravity", "address": "0xaaa111"}],
                 ),
+                mock.patch.object(
+                    server,
+                    "_check_logind_lock_state",
+                    return_value=("unlocked", "logind_unlocked"),
+                ),
                 mock.patch.object(server, "_run_cmd", side_effect=fake_run),
             ):
+                server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
                 asyncio.run(_exercise())
 
                 # Verify screenshot(after_ms=...) returning ABORTED_BY_USER string also serializes cleanly
@@ -1905,6 +1924,34 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                         return res.content[0].text
 
                 self.assertEqual(asyncio.run(_aborted()), "ABORTED_BY_USER")
+
+                # Verify SESSION_LOCKED and SESSION_LOCK_UNVERIFIABLE serialize cleanly across dual-return tools
+                stop_f.unlink()
+                async def _check_lock_msgs(expected: str) -> None:
+                    async with Client(server.mcp) as client:
+                        for tname, tparams in (
+                            ("screenshot", {}),
+                            ("move_and_click", {"x": 200, "y": 200}),
+                            ("wait_for", {"mode": "stable"}),
+                            ("scroll_and_capture", {"direction": "down", "amount": 1, "steps": 1}),
+                        ):
+                            res = await client.call_tool(tname, tparams)
+                            self.assertEqual([type(c).__name__ for c in res.content], ["TextContent"])
+                            self.assertEqual(res.content[0].text, expected)
+
+                with mock.patch.object(
+                    server,
+                    "_check_logind_lock_state",
+                    return_value=("locked", "logind_locked_hint"),
+                ):
+                    asyncio.run(_check_lock_msgs("SESSION_LOCKED"))
+
+                with mock.patch.object(
+                    server,
+                    "_check_logind_lock_state",
+                    return_value=("unverifiable", "loginctl_exit_1"),
+                ):
+                    asyncio.run(_check_lock_msgs("SESSION_LOCK_UNVERIFIABLE"))
 
     def test_stdio_jsonrpc_handshake(self) -> None:
         server_path = Path(__file__).resolve().with_name("server.py")
@@ -2326,6 +2373,384 @@ class TestShellScriptsAndPackagingParity(unittest.TestCase):
             )
             self.assertEqual(purge_res.returncode, 0, msg=purge_res.stderr or purge_res.stdout)
             self.assertFalse(user_guides.exists())
+
+
+class TestSessionLockEnforcement(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.stop_file = Path(self.tmp_dir.name) / "stop"
+        self.state_file = Path(self.tmp_dir.name) / "state.json"
+        server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
+        self.patches = [
+            mock.patch.object(server, "STOP_FILE", self.stop_file),
+            mock.patch.object(server, "STATE_FILE", self.state_file),
+            mock.patch.object(server, "_hypr_socket_path", return_value=None),
+            mock.patch.object(server, "_notify_shell"),
+            mock.patch.object(server.time, "sleep"),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp_dir.cleanup()
+
+    def test_check_hyprland_lock_state_cases(self) -> None:
+        with mock.patch.object(
+            server,
+            "_hypr_ipc",
+            return_value=json.dumps([{"name": "eDP-1", "solitaryBlockedBy": ["WINDOWED", "LOCK"]}]),
+        ):
+            self.assertEqual(server._check_hyprland_lock_state(), ("locked", "compositor_session_lock"))
+
+        with mock.patch.object(
+            server,
+            "_hypr_ipc",
+            return_value=json.dumps([{"name": "eDP-1", "solitaryBlockedBy": ["WINDOWED"]}]),
+        ):
+            self.assertEqual(server._check_hyprland_lock_state(), ("unlocked", "compositor_unlocked"))
+
+        with mock.patch.object(
+            server,
+            "_hypr_ipc",
+            return_value=json.dumps([{"name": "eDP-1", "solitaryBlockedBy": ["WORKSPACE"]}]),
+        ):
+            state, _ = server._check_hyprland_lock_state()
+            self.assertEqual(state, "unverifiable")
+
+        with mock.patch.object(
+            server,
+            "_hypr_ipc",
+            return_value=json.dumps([{"name": "eDP-1"}]),
+        ):
+            state, _ = server._check_hyprland_lock_state()
+            self.assertEqual(state, "unverifiable")
+
+        with mock.patch.object(server, "_hypr_ipc", return_value="[]"):
+            state, _ = server._check_hyprland_lock_state()
+            self.assertEqual(state, "unverifiable")
+
+        with mock.patch.object(server, "_hypr_ipc", side_effect=OSError("socket down")):
+            state, _ = server._check_hyprland_lock_state()
+            self.assertEqual(state, "unverifiable")
+
+    def test_check_logind_lock_state_cases(self) -> None:
+        with mock.patch.dict(os.environ, {"XDG_SESSION_ID": "1"}, clear=False):
+            with mock.patch.object(
+                server.subprocess,
+                "run",
+                return_value=SimpleNamespace(
+                    returncode=0,
+                    stdout="LockedHint=yes\nActive=yes\nState=active\n",
+                    stderr="",
+                ),
+            ):
+                self.assertEqual(server._check_logind_lock_state(), ("locked", "logind_locked_hint"))
+
+            with mock.patch.object(
+                server.subprocess,
+                "run",
+                return_value=SimpleNamespace(
+                    returncode=0,
+                    stdout="LockedHint=no\nActive=no\nState=closing\n",
+                    stderr="",
+                ),
+            ):
+                state, _ = server._check_logind_lock_state()
+                self.assertEqual(state, "locked")
+
+            with mock.patch.object(
+                server.subprocess,
+                "run",
+                return_value=SimpleNamespace(
+                    returncode=0,
+                    stdout="LockedHint=no\nActive=yes\nState=active\n",
+                    stderr="",
+                ),
+            ):
+                self.assertEqual(server._check_logind_lock_state(), ("unlocked", "logind_unlocked"))
+
+            with mock.patch.object(
+                server.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=1, stdout="", stderr="not found"),
+            ):
+                state, _ = server._check_logind_lock_state()
+                self.assertEqual(state, "unverifiable")
+
+            with mock.patch.object(
+                server.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=0, stdout="LockedHint=no\n", stderr=""),
+            ):
+                state, _ = server._check_logind_lock_state()
+                self.assertEqual(state, "unverifiable")
+
+            with mock.patch.object(server.subprocess, "run", side_effect=FileNotFoundError("no loginctl")):
+                state, _ = server._check_logind_lock_state()
+                self.assertEqual(state, "unverifiable")
+
+            with mock.patch.object(server.subprocess, "run", side_effect=subprocess.TimeoutExpired("loginctl", 2)):
+                state, _ = server._check_logind_lock_state()
+                self.assertEqual(state, "unverifiable")
+
+    def test_precheck_blocks_all_input_and_capture_tools_when_locked_or_unverifiable(self) -> None:
+        for mode_label, comp_res, log_res, expected in (
+            ("locked_compositor", ("locked", "compositor_session_lock"), ("unlocked", "logind_unlocked"), "SESSION_LOCKED"),
+            ("locked_logind", ("unlocked", "compositor_unlocked"), ("locked", "logind_locked_hint"), "SESSION_LOCKED"),
+            ("unverifiable_compositor", ("unverifiable", "compositor_lock_field_missing"), ("unlocked", "logind_unlocked"), "SESSION_LOCK_UNVERIFIABLE"),
+            ("unverifiable_logind", ("unlocked", "compositor_unlocked"), ("unverifiable", "loginctl_exit_1"), "SESSION_LOCK_UNVERIFIABLE"),
+        ):
+            with (
+                mock.patch.object(server, "_check_hyprland_lock_state", return_value=comp_res),
+                mock.patch.object(server, "_check_logind_lock_state", return_value=log_res),
+                mock.patch.object(server, "_run_cmd") as run_mock,
+                mock.patch.object(server, "_wl_copy") as wl_copy_mock,
+            ):
+                server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
+                self.assertEqual(server.screenshot(after_ms=0), expected, msg=mode_label)
+                self.assertEqual(server.screenshot(window="0xaaa111"), expected, msg=mode_label)
+                self.assertEqual(server.find_text("Submit"), expected, msg=mode_label)
+                self.assertEqual(server.wait_for(mode="stable"), expected, msg=mode_label)
+                self.assertEqual(server.move_and_click(100, 200), expected, msg=mode_label)
+                self.assertEqual(server.drag(100, 200, 300, 400), expected, msg=mode_label)
+                self.assertEqual(server.type_text("hello"), expected, msg=mode_label)
+                self.assertEqual(server.paste_text("hello", restore_clipboard=True), expected, msg=mode_label)
+                self.assertEqual(server.press_key("Home"), expected, msg=mode_label)
+                self.assertEqual(server.hotkey("SUPER", "K"), expected, msg=mode_label)
+                self.assertEqual(server.scroll("down", 5), expected, msg=mode_label)
+                self.assertEqual(server.scroll_and_capture("down", 5, steps=2), expected, msg=mode_label)
+                self.assertEqual(server.click_and_type(100, 200, "hi"), expected, msg=mode_label)
+                self.assertEqual(server.switch_workspace("1"), expected, msg=mode_label)
+                self.assertEqual(server.focus_window(window_class="brave"), expected, msg=mode_label)
+                self.assertEqual(server.run_actions([{"action": "click", "x": 10, "y": 10}]), expected, msg=mode_label)
+                run_mock.assert_not_called()
+                wl_copy_mock.assert_not_called()
+
+    def test_mid_operation_session_lock_suspends_and_releases_held_buttons(self) -> None:
+        # 1) move_and_click locks mid-bezier -> zero ydotool clicks fired
+        lock_state = {"locked": False}
+
+        def fake_hypr_ipc(cmd: str, timeout: float = 2.0) -> str:
+            if cmd == "j/monitors":
+                if lock_state["locked"]:
+                    return json.dumps([{"name": "eDP-1", "solitaryBlockedBy": ["WINDOWED", "LOCK"]}])
+                return json.dumps(SAMPLE_MONITORS_RAW)
+            if cmd == "j/cursorpos":
+                return '{"x": 0, "y": 0}'
+            if cmd == "j/activewindow":
+                return "{}"
+            if cmd.startswith("dispatch hl.dsp.cursor.move"):
+                return "ok"
+            raise AssertionError(f"Unexpected IPC: {cmd}")
+
+        move_count = 0
+
+        def move_lock_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            nonlocal move_count
+            if args[:2] == ["hyprctl", "dispatch"] and "cursor.move" in args[2]:
+                move_count += 1
+                if move_count == 2:
+                    lock_state["locked"] = True
+                return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+            if args[0] == "ydotool":
+                raise AssertionError(f"ydotool must not run after lock: {args}")
+            return SimpleNamespace(stdout=fake_hypr_ipc("j/monitors" if "monitors" in args else "j/cursorpos"), stderr="", returncode=0)
+
+        # Route _hypr_ipc directly via fake_hypr_ipc while locking on move 2
+        def fake_hypr_move_lock(cmd: str, timeout: float = 2.0) -> str:
+            nonlocal move_count
+            if cmd.startswith("dispatch hl.dsp.cursor.move"):
+                move_count += 1
+                if move_count == 2:
+                    lock_state["locked"] = True
+                return "ok"
+            return fake_hypr_ipc(cmd, timeout=timeout)
+
+        with (
+            mock.patch.object(server, "_hypr_ipc", side_effect=fake_hypr_move_lock),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+            mock.patch.object(server, "_run_cmd", side_effect=move_lock_run),
+        ):
+            res = server.move_and_click(900, 700)
+        self.assertEqual(res, "SESSION_LOCKED")
+        self.assertEqual(move_count, 2)
+
+        # 2) drag locks mid-drag after button down -> MUST release button up in finally
+        lock_state["locked"] = False
+        held = False
+        drag_moves = 0
+        yd_cmds: list[list[str]] = []
+
+        def fake_hypr_drag_lock(cmd: str, timeout: float = 2.0) -> str:
+            nonlocal drag_moves
+            if cmd.startswith("dispatch hl.dsp.cursor.move"):
+                if held:
+                    drag_moves += 1
+                    if drag_moves == 2:
+                        lock_state["locked"] = True
+                return "ok"
+            return fake_hypr_ipc(cmd, timeout=timeout)
+
+        def drag_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            nonlocal held
+            if args[0] == "ydotool":
+                yd_cmds.append(args)
+                if args == ["ydotool", "click", "0x40"]:
+                    held = True
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            raise AssertionError(f"Unexpected cmd: {args}")
+
+        with (
+            mock.patch.object(server, "_hypr_ipc", side_effect=fake_hypr_drag_lock),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+            mock.patch.object(server, "_run_cmd", side_effect=drag_run),
+        ):
+            drag_res = server.drag(100, 100, 600, 500)
+        self.assertEqual(drag_res, "SESSION_LOCKED")
+        self.assertEqual(yd_cmds, [["ydotool", "click", "0x40"], ["ydotool", "click", "0x80"]])
+
+        # 3) type_text locks after 2 characters -> stops typing immediately
+        lock_state["locked"] = False
+        typed_chars: list[object] = []
+
+        def type_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            typed_chars.append(input_data)
+            if len(typed_chars) == 2:
+                lock_state["locked"] = True
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+        with (
+            mock.patch.object(server, "_hypr_ipc", side_effect=fake_hypr_ipc),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+            mock.patch.object(server, "_run_cmd", side_effect=type_run),
+        ):
+            type_res = server.type_text("abcdef")
+        self.assertEqual(type_res, "SESSION_LOCKED")
+        self.assertEqual(typed_chars, ["a", "b"])
+
+        # 4) scroll_and_capture & wait_for & run_actions(restore_workspace=True) mid-operation locks
+        lock_state["locked"] = False
+        raw_png = _make_png(400, 300)
+        grim_count = 0
+
+        def sc_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            nonlocal grim_count
+            if args[0] == "grim":
+                grim_count += 1
+                return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+            if args[:3] == ["ydotool", "mousemove", "--wheel"]:
+                lock_state["locked"] = True
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with (
+            mock.patch.object(server, "_hypr_ipc", side_effect=fake_hypr_ipc),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+            mock.patch.object(server, "_run_cmd", side_effect=sc_run),
+        ):
+            sc_res = server.scroll_and_capture(steps=3)
+        self.assertEqual(sc_res, "SESSION_LOCKED")
+        self.assertEqual(grim_count, 1)
+
+        # wait_for locks after first poll
+        lock_state["locked"] = False
+        wf_polls = 0
+
+        def wf_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            nonlocal wf_polls
+            if args[0] == "grim":
+                wf_polls += 1
+                if wf_polls == 1:
+                    lock_state["locked"] = True
+                return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with (
+            mock.patch.object(server, "_hypr_ipc", side_effect=fake_hypr_ipc),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+            mock.patch.object(server, "_run_cmd", side_effect=wf_run),
+        ):
+            wf_res = server.wait_for(mode="change", timeout_ms=3000)
+        self.assertEqual(wf_res, "SESSION_LOCKED")
+        self.assertEqual(wf_polls, 1)
+
+        # run_actions(restore_workspace=True) locks mid-macro -> aborts AND does NOT restore workspace
+        lock_state["locked"] = False
+        dispatches: list[str] = []
+
+        def ra_hypr(cmd: str, timeout: float = 2.0) -> str:
+            if cmd.startswith("dispatch "):
+                dispatches.append(cmd[len("dispatch "):])
+                if 'workspace = "1"' in cmd:
+                    lock_state["locked"] = True
+                return "ok"
+            return fake_hypr_ipc(cmd, timeout=timeout)
+
+        with (
+            mock.patch.object(server, "_hypr_ipc", side_effect=ra_hypr),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+            mock.patch.object(server, "_run_cmd") as ra_run_mock,
+        ):
+            ra_res = server.run_actions(
+                steps=[
+                    {"action": "switch_workspace", "workspace": "1"},
+                    {"action": "click", "x": 100, "y": 100},
+                ],
+                restore_workspace=True,
+            )
+        self.assertEqual(ra_res, "SESSION_LOCKED")
+        self.assertNotIn('hl.dsp.focus({ workspace = "2" })', dispatches)
+        ra_run_mock.assert_not_called()
+
+        # screenshot(after_ms=200) locks during sleep -> aborts before grim
+        lock_state["locked"] = False
+
+        def lock_during_sleep(_secs: float) -> bool:
+            lock_state["locked"] = True
+            return True
+
+        with (
+            mock.patch.object(server, "_hypr_ipc", side_effect=fake_hypr_ipc),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+            mock.patch.object(server, "_interruptible_sleep", side_effect=lock_during_sleep),
+            mock.patch.object(server, "_run_cmd") as ss_run_mock,
+        ):
+            ss_res = server.screenshot(after_ms=200)
+        self.assertEqual(ss_res, "SESSION_LOCKED")
+        ss_run_mock.assert_not_called()
+
+    def test_get_desktop_state_reports_session_lock(self) -> None:
+        with (
+            mock.patch.object(
+                server,
+                "_hypr_ipc",
+                side_effect=lambda cmd, timeout=2.0: (
+                    json.dumps([{"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "transform": 0, "focused": True, "solitaryBlockedBy": ["WINDOWED", "LOCK"], "activeWorkspace": {"id": 1, "name": "1"}}])
+                    if cmd == "j/monitors"
+                    else ('{"x": 10, "y": 20}' if cmd == "j/cursorpos" else "{}")
+                ),
+            ),
+            mock.patch.object(server, "_check_logind_lock_state", return_value=("unlocked", "logind_unlocked")),
+        ):
+            st = json.loads(server.get_desktop_state())
+
+        self.assertEqual(st["status"], "locked")
+        self.assertEqual(st["session_lock"]["state"], "locked")
+        self.assertTrue(st["session_lock"]["locked"])
+        self.assertTrue(st["session_lock"]["verified"])
+        self.assertEqual(st["session_lock"]["reason"], "compositor_session_lock")
 
 
 if __name__ == "__main__":
