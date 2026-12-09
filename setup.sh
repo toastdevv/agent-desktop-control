@@ -39,7 +39,7 @@ Options:
       --skip-systemd              Skip ydotool.service check
       --skip-keybinds             Skip ~/.config/hypr/bindings.lua update
       --skip-hyprctl              Skip hyprctl reload / configerrors check
-      --upgrade-venv              Upgrade pip packages inside the venv
+      --upgrade-venv              Reinstall hash-locked Python dependencies inside the venv
   -h, --help                      Show this help
 USAGE
 }
@@ -161,7 +161,7 @@ stage_system_package_plugin() {
   mkdir -p "$dst/i18n" "$dst/mcp" "$dst/scripts" "$dst/skills/hyprland-desktop/guides" "$dst/antigravity/assets"
   cp "$src/manifest.json" "$src/Panel.qml" "$src/StateModel.js" "$src/README.md" "$src/LICENSE" "$src/AGENTS.md" "$src/setup.sh" "$src/uninstall.sh" "$dst/"
   cp "$src/i18n/en.json" "$dst/i18n/en.json"
-  cp "$src/mcp/server.py" "$src/mcp/test_server.py" "$src/mcp/requirements.txt" "$dst/mcp/"
+  cp "$src/mcp/server.py" "$src/mcp/test_server.py" "$src/mcp/requirements.txt" "$src/mcp/requirements.in" "$dst/mcp/"
   cp "$src/scripts/stop_agent.sh" "$src/scripts/reset_agent.sh" "$src/scripts/run_mcp.sh" "$dst/scripts/"
   cp "$src/skills/hyprland-desktop/SKILL.md" "$dst/skills/hyprland-desktop/SKILL.md"
   cp "$src/skills/hyprland-desktop/guides/_AUTHORING.md" "$dst/skills/hyprland-desktop/guides/_AUTHORING.md"
@@ -261,12 +261,12 @@ fi
 REQ_FILE="$PLUGIN_DIR/mcp/requirements.txt"
 REQ_STAMP="$VENV_DIR/.req_stamp"
 if (( UPGRADE_VENV )); then
-  echo "Upgrading Python dependencies in $VENV_DIR..."
-  "$VENV_DIR/bin/python" -m pip install --upgrade -r "$REQ_FILE"
+  echo "Syncing hash-locked Python dependencies in $VENV_DIR..."
+  "$VENV_DIR/bin/python" -m pip install --require-hashes --no-deps --upgrade -r "$REQ_FILE"
   touch "$REQ_STAMP"
 elif ! "$VENV_DIR/bin/python" -B -c "import fastmcp, PIL" >/dev/null 2>&1 || [[ ! -f "$REQ_STAMP" || "$REQ_FILE" -nt "$REQ_STAMP" ]]; then
-  echo "Installing Python dependencies into $VENV_DIR..."
-  "$VENV_DIR/bin/python" -m pip install -r "$REQ_FILE"
+  echo "Installing hash-locked Python dependencies into $VENV_DIR..."
+  "$VENV_DIR/bin/python" -m pip install --require-hashes --no-deps -r "$REQ_FILE"
   touch "$REQ_STAMP"
 else
   echo "Python venv already up to date at $VENV_DIR."

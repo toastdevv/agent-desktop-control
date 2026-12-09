@@ -1,6 +1,6 @@
 # Maintainer: toastdevv <https://github.com/toastdevv>
 pkgname=agent-desktop-control
-pkgver=1.7.2
+pkgver=1.7.3
 pkgrel=1
 pkgdesc='Hyprland (Wayland) desktop automation MCP server and Omarchy Quattro kill-switch widget'
 arch=('any')
@@ -21,8 +21,8 @@ optdepends=(
   'omarchy: Omarchy Quattro shell bar widget integration'
 )
 install=agent-desktop-control.install
-source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-# Run `updpkgsums` when publishing a tagged release tarball.
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Pin exact archive sha256 with `updpkgsums` after publishing tag v$pkgver.
 sha256sums=('SKIP')
 
 package() {
@@ -47,6 +47,7 @@ package() {
   install -m 0644 "$src_dir/mcp/server.py" "$dest/mcp/server.py"
   install -m 0644 "$src_dir/mcp/test_server.py" "$dest/mcp/test_server.py"
   install -m 0644 "$src_dir/mcp/requirements.txt" "$dest/mcp/requirements.txt"
+  install -m 0644 "$src_dir/mcp/requirements.in" "$dest/mcp/requirements.in"
 
   install -m 0755 "$src_dir/scripts/stop_agent.sh" "$dest/scripts/stop_agent.sh"
   install -m 0755 "$src_dir/scripts/reset_agent.sh" "$dest/scripts/reset_agent.sh"

@@ -48,7 +48,7 @@ omarchy plugin add https://github.com/toastdevv/agent-desktop-control.git --enab
 
 `setup.sh` is interactive by default (or pass `--yes` for non-interactive defaults) and safe to re-run anytime. It:
 1. Checks required system packages and `ydotool.service`.
-2. Creates an isolated Python venv at `~/.local/share/toastdevv.agent-desktop-control/venv` and installs `fastmcp` and `Pillow`.
+2. Creates an isolated Python venv at `~/.local/share/toastdevv.agent-desktop-control/venv` and installs version-pinned, SHA-256 hash-verified `fastmcp` and `Pillow` dependencies from `mcp/requirements.txt` (`--require-hashes --no-deps`).
 3. Configures your AI agent harness (Antigravity standalone MCP + skill, or the bundled Antigravity plugin) while migrating and preserving personal guides in `~/.config/agent-desktop-control/guides/`.
 4. Adds a managed keybind block (`SUPER + Y` and `SUPER + ALT + Y`) to `~/.config/hypr/bindings.lua` and reloads Hyprland (`hyprctl reload` + `hyprctl configerrors`).
 
@@ -60,7 +60,7 @@ omarchy plugin add https://github.com/toastdevv/agent-desktop-control.git --enab
 | `--antigravity-mode=standalone\|plugin\|skip` | Choose how Antigravity loads the MCP server and skill |
 | `--install-deps` | Install missing Arch packages automatically via `sudo pacman -S --needed` |
 | `--skip-keybinds` | Do not modify `~/.config/hypr/bindings.lua` |
-| `--upgrade-venv` | Upgrade Python packages inside the external venv |
+| `--upgrade-venv` | Reinstall/sync hash-locked Python packages inside the external venv |
 
 ---
 
@@ -146,7 +146,7 @@ If you automate recurring apps or sites (e.g. CAD tools, web math forms, editors
 
 ---
 
-## Available MCP Tools (`v1.7.2`)
+## Available MCP Tools (`v1.7.3`)
 
 | Category | Tools | What They Do |
 |---|---|---|

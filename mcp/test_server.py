@@ -2374,6 +2374,44 @@ class TestShellScriptsAndPackagingParity(unittest.TestCase):
             self.assertEqual(purge_res.returncode, 0, msg=purge_res.stderr or purge_res.stdout)
             self.assertFalse(user_guides.exists())
 
+    def test_requirements_lock_and_setup_hash_enforcement(self) -> None:
+        req_text = (REPO_ROOT / "mcp" / "requirements.txt").read_text(encoding="utf-8")
+        entries: list[str] = []
+        buf = ""
+        for raw_line in req_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.endswith("\\"):
+                buf += stripped[:-1] + " "
+            else:
+                buf += stripped
+                if buf.strip():
+                    entries.append(buf.strip())
+                buf = ""
+        if buf.strip():
+            entries.append(buf.strip())
+
+        self.assertGreater(len(entries), 10)
+        pkgs: set[str] = set()
+        for entry in entries:
+            m = re.match(r"^([A-Za-z0-9_.-]+)==([^\s;]+)", entry)
+            self.assertIsNotNone(m, msg=f"Unpinned requirement entry: {entry[:120]}")
+            assert m is not None
+            pkgs.add(m.group(1).lower())
+            hashes = re.findall(r"--hash=sha256:[0-9a-f]{64}\b", entry)
+            self.assertGreaterEqual(len(hashes), 1, msg=f"Missing sha256 hash on {m.group(1)}")
+
+        self.assertIn("fastmcp", pkgs)
+        self.assertIn("pillow", pkgs)
+
+        setup_text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+        pip_lines = [ln.strip() for ln in setup_text.splitlines() if "pip install" in ln]
+        self.assertGreaterEqual(len(pip_lines), 2)
+        for ln in pip_lines:
+            self.assertIn("--require-hashes", ln, msg=f"Missing --require-hashes in: {ln}")
+            self.assertIn("--no-deps", ln, msg=f"Missing --no-deps in: {ln}")
+
 
 class TestSessionLockEnforcement(unittest.TestCase):
     def setUp(self) -> None:
