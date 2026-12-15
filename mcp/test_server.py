@@ -108,8 +108,10 @@ ALL_TOOL_NAMES = [
     "hotkey",
     "list_windows",
     "move_and_click",
+    "paginate_and_capture",
     "paste_text",
     "press_key",
+    "read_text",
     "run_actions",
     "screenshot",
     "scroll",
@@ -491,6 +493,10 @@ class TestToolsWithMocks(unittest.TestCase):
             self.assertEqual(server.hotkey("SUPER", "K"), "ABORTED_BY_USER")
             self.assertEqual(server.scroll("down", 5), "ABORTED_BY_USER")
             self.assertEqual(server.scroll_and_capture("down", 5, steps=2), "ABORTED_BY_USER")
+            pag_abort = json.loads(server.paginate_and_capture(key="Down"))
+            self.assertEqual(pag_abort["status"], "ABORTED_BY_USER")
+            self.assertEqual(pag_abort["stopped_reason"], "aborted")
+            self.assertEqual(pag_abort["frames_captured"], 0)
             self.assertEqual(server.wait_for(mode="stable"), "ABORTED_BY_USER")
             self.assertEqual(server.click_and_type(100, 200, "hi"), "ABORTED_BY_USER")
             self.assertEqual(server.switch_workspace("1"), "ABORTED_BY_USER")
@@ -1809,16 +1815,680 @@ class TestToolsWithMocks(unittest.TestCase):
         self.assertEqual(aborted, "ABORTED_BY_USER")
         self.assertNotIn('dispatch:hl.dsp.focus({ workspace = "2" })', events)
 
+    def test_dark_mode_ocr_upscale_separator_and_fuzzy_matching(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        dark_bg = (28, 30, 36)
+        light_fg = (220, 224, 232)
+
+        def _dark_png(w: int, h: int, text: str, font_size: int = 16) -> bytes:
+            im = Image.new("RGB", (w, h), dark_bg)
+            ImageDraw.Draw(im).text((16, 14), text, fill=light_fg, font=ImageFont.load_default(size=font_size))
+            b = io.BytesIO()
+            im.save(b, format="PNG")
+            return b.getvalue()
+
+        small_file_png = _dark_png(420, 48, "Quarterly_Report_2026_Final.pptx", font_size=16)
+        # Large dark-mode frame with small light text -> triggers full-screen fallback
+        large_im = Image.new("RGB", (800, 300), dark_bg)
+        ImageDraw.Draw(large_im).text(
+            (40, 120), "Architecture_Notes.pptx", fill=(180, 185, 195), font=ImageFont.load_default(size=18)
+        )
+        large_buf = io.BytesIO()
+        large_im.save(large_buf, format="PNG")
+        large_dark_png = large_buf.getvalue()
+
+        active_png = {"bytes": small_file_png}
+        real_run = server._run_cmd
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=active_png["bytes"], stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            res_small = json.loads(
+                server.find_text(
+                    "Quarterly_Report_2026_Final.pptx",
+                    region=[100, 500, 420, 48],
+                    preprocess="auto",
+                )
+            )
+            active_png["bytes"] = large_dark_png
+            res_large = json.loads(
+                server.find_text(
+                    "Architecture_Notes.pptx",
+                    region=[0, 0, 800, 300],
+                    preprocess="auto",
+                )
+            )
+
+        self.assertEqual(res_small["preprocess_used"], "invert+upscale2x")
+        self.assertGreaterEqual(res_small["count"], 1)
+        m0 = res_small["matches"][0]
+        # Rescaled back by 2x into global coordinates inside [100..520, 500..548]
+        self.assertGreaterEqual(m0["x"], 100)
+        self.assertLessEqual(m0["x"], 520)
+        self.assertGreaterEqual(m0["y"], 500)
+        self.assertLessEqual(m0["y"], 548)
+        self.assertLess(m0["bbox"][2], 420)
+        self.assertLess(m0["bbox"][3], 48)
+
+        self.assertGreaterEqual(res_large["count"], 1)
+        self.assertGreaterEqual(res_large["matches"][0]["x"], 40)
+        self.assertLess(res_large["matches"][0]["x"], 800)
+
+        # Synthetic TSV unit tests for separator normalization and fuzzy confusable matching
+        tsv_header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        tsv_split = (
+            tsv_header
+            + "5\t1\t1\t1\t1\t1\t20\t40\t80\t16\t92\tQuarterly\n"
+            + "5\t1\t1\t1\t1\t2\t104\t40\t60\t16\t90\tReport\n"
+            + "5\t1\t1\t1\t1\t3\t168\t40\t40\t16\t91\t2026\n"
+            + "5\t1\t1\t1\t1\t4\t212\t40\t45\t16\t89\tFinal\n"
+            + "5\t1\t1\t1\t1\t5\t260\t40\t36\t16\t88\tpptx\n"
+        )
+        norm_hits = server.parse_tesseract_tsv(
+            tsv_split,
+            query="Quarterly_Report_2026_Final.pptx",
+            origin_x=100,
+            origin_y=200,
+            scale_x=0.5,
+            scale_y=0.5,
+            normalize_separators=True,
+        )
+        self.assertEqual(len(norm_hits), 1)
+        self.assertEqual(norm_hits[0]["bbox"], [110, 220, 138, 8])
+
+        no_norm_hits = server.parse_tesseract_tsv(
+            tsv_split,
+            query="Quarterly_Report_2026_Final.pptx",
+            origin_x=100,
+            origin_y=200,
+            scale_x=0.5,
+            scale_y=0.5,
+            normalize_separators=False,
+        )
+        self.assertEqual(no_norm_hits, [])
+
+        tsv_fuzzy = (
+            tsv_header
+            + "5\t1\t1\t1\t1\t1\t10\t10\t40\t14\t85\tSIide\n"
+            + "5\t1\t1\t1\t1\t2\t55\t10\t18\t14\t88\t12\n"
+            + "5\t1\t1\t1\t1\t3\t78\t10\t16\t14\t90\tof\n"
+            + "5\t1\t1\t1\t1\t4\t98\t10\t20\t14\t87\t24\n"
+            + "5\t1\t1\t1\t2\t1\t10\t40\t38\t14\t80\tltem\n"
+            + "5\t1\t1\t1\t2\t2\t52\t40\t22\t14\t82\tIO\n"
+        )
+        fuzzy_slide = server.parse_tesseract_tsv(
+            tsv_fuzzy,
+            query="Slide 12 of 24",
+            origin_x=0,
+            origin_y=0,
+            scale_x=1.0,
+            scale_y=1.0,
+            match_mode="fuzzy",
+        )
+        self.assertEqual(len(fuzzy_slide), 1)
+        self.assertGreaterEqual(fuzzy_slide[0]["similarity"], 0.9)
+
+        fuzzy_item = server.parse_tesseract_tsv(
+            tsv_fuzzy,
+            query="Item 10",
+            origin_x=0,
+            origin_y=0,
+            scale_x=1.0,
+            scale_y=1.0,
+            match_mode="fuzzy",
+        )
+        self.assertEqual(len(fuzzy_item), 1)
+        self.assertEqual(fuzzy_item[0]["text"], "ltem IO")
+
+    def test_read_text_json_and_coordinates(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        im = Image.new("RGB", (300, 60), (28, 30, 36))
+        ImageDraw.Draw(im).text((30, 18), "Page 3 of 10", fill=(225, 228, 234), font=ImageFont.load_default(size=18))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        slide_png = buf.getvalue()
+
+        real_run = server._run_cmd
+        fake_toplevels = [
+            {"identifier": "id-21", "app_id": "brave-origin", "title": "Slides", "address": "0x2222"}
+        ]
+        clients = [
+            {
+                "address": "0x2222",
+                "title": "Slides",
+                "class": "brave-origin",
+                "initialTitle": "Brave",
+                "initialClass": "brave-origin",
+                "workspace": {"id": 21, "name": "21"},
+                "monitor": 0,
+                "at": [0, 0],
+                "size": [1920, 1080],
+                "floating": False,
+                "fullscreen": 0,
+                "focusHistoryID": 1,
+                "pid": 2002,
+            }
+        ]
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[:3] == ["hyprctl", "clients", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(clients), stderr="", returncode=0)
+            if args[0] == "grim":
+                if args == ["grim", "-T", "id-21", "-"]:
+                    full = Image.new("RGB", (1920, 1080), (28, 30, 36))
+                    full.paste(im, (0, 1020))
+                    fb = io.BytesIO()
+                    full.save(fb, format="PNG")
+                    return SimpleNamespace(stdout=fb.getvalue(), stderr=b"", returncode=0)
+                return SimpleNamespace(stdout=slide_png, stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server, "list_foreign_toplevels", return_value=fake_toplevels),
+        ):
+            res = json.loads(server.read_text(region=[0, 1020, 300, 60]))
+            res_ws = json.loads(server.read_text(region=[0, 1020, 300, 60], workspace="21"))
+
+        for payload in (res, res_ws):
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["preprocess_used"], "invert+upscale2x")
+            self.assertIn("3", payload["text"])
+            self.assertIn("10", payload["text"])
+            self.assertEqual(payload["region"], [0, 1020, 300, 60])
+            self.assertGreaterEqual(len(payload["lines"]), 1)
+            ln0 = payload["lines"][0]
+            self.assertGreaterEqual(ln0["x"], 0)
+            self.assertLessEqual(ln0["x"], 300)
+            self.assertGreaterEqual(ln0["y"], 1020)
+            self.assertLessEqual(ln0["y"], 1080)
+            self.assertFalse(payload["agent_stopped"])
+
+    def test_direct_disk_save_path_and_save_dir(self) -> None:
+        raw_png = _make_png(640, 480)
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+            if args[:3] == ["ydotool", "mousemove", "--wheel"]:
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "nested" / "shots"
+            p_webp = out_dir / "cap.webp"
+            p_png = out_dir / "cap_with_img.png"
+            p_wait = out_dir / "wait_done.jpg"
+            scroll_dir = Path(tmp) / "scroll_frames"
+
+            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+                # 1) screenshot(save_path=...) omits image by default, creates dirs, infers webp
+                ss_str = server.screenshot(save_path=str(p_webp))
+                self.assertIsInstance(ss_str, str)
+                ss_meta = json.loads(ss_str)
+                self.assertEqual(ss_meta["saved_path"], str(p_webp.resolve()))
+                self.assertEqual(ss_meta["image_format"], "webp")
+                self.assertTrue(p_webp.is_file())
+                with Image.open(p_webp) as im:
+                    self.assertEqual(im.format, "WEBP")
+
+                # 2) screenshot(save_path=..., return_image=True) both writes file and returns image
+                ss_both = server.screenshot(save_path=str(p_png), return_image=True)
+                self.assertIsInstance(ss_both, list)
+                img_obj, meta_both_s = ss_both
+                meta_both = json.loads(meta_both_s)
+                self.assertEqual(meta_both["image_format"], "png")
+                self.assertEqual(p_png.read_bytes(), img_obj.data)
+
+                # 3) wait_for(screenshot_save_path=...) omits image unless return_screenshot=True
+                wf_str = server.wait_for(mode="stable", stable_ms=0, screenshot_save_path=str(p_wait))
+                self.assertIsInstance(wf_str, str)
+                wf_meta = json.loads(wf_str)
+                self.assertEqual(wf_meta["screenshot"]["saved_path"], str(p_wait.resolve()))
+                self.assertTrue(p_wait.is_file())
+
+                # 4) scroll_and_capture(save_dir=...) writes zero-padded frames and returns plain JSON
+                sc_str = server.scroll_and_capture(
+                    direction="down",
+                    amount=2,
+                    steps=2,
+                    stop_when_unchanged=False,
+                    save_dir=str(scroll_dir),
+                    filename_prefix="page_",
+                    image_format="png",
+                )
+                self.assertIsInstance(sc_str, str)
+                sc_meta = json.loads(sc_str)
+                self.assertEqual(len(sc_meta["saved_paths"]), 3)
+                self.assertTrue((scroll_dir / "page_0001.png").is_file())
+                self.assertTrue((scroll_dir / "page_0003.png").is_file())
+
+                # 5) scroll_and_capture(stitch=True, save_dir=...) writes stitched file
+                sc_stitch_str = server.scroll_and_capture(
+                    direction="down",
+                    amount=2,
+                    steps=1,
+                    stitch=True,
+                    stop_when_unchanged=False,
+                    save_dir=str(scroll_dir),
+                    filename_prefix="panel_",
+                    image_format="webp",
+                )
+                self.assertIsInstance(sc_stitch_str, str)
+                sc_stitch_meta = json.loads(sc_stitch_str)
+                self.assertTrue((scroll_dir / "panel_stitched.webp").is_file())
+                self.assertEqual(sc_stitch_meta["saved_paths"], [str((scroll_dir / "panel_stitched.webp").resolve())])
+
+    def test_paginate_and_capture_triggers_stop_and_abort(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        def _slide_png(label: str, idx: int) -> bytes:
+            im = Image.new("RGB", (600, 360), (245, 246, 250))
+            draw = ImageDraw.Draw(im)
+            draw.rectangle([40, 40, 560, 280], fill=(30, 60, 120))
+            # Distinct visual content per slide so _image_diff_ratio exceeds 0.002
+            draw.rectangle([60, 180, 160 + idx * 90, 250], fill=(220, 140 + idx * 25, 60))
+            draw.text((80, 90), label, fill=(255, 255, 255), font=ImageFont.load_default(size=32))
+            draw.text((480, 310), "Next", fill=(20, 20, 20), font=ImageFont.load_default(size=24))
+            b = io.BytesIO()
+            im.save(b, format="PNG")
+            return b.getvalue()
+
+        s1 = _slide_png("Page 1", 1)
+        s2 = _slide_png("Page 2", 2)
+        s3 = _slide_png("Page 3", 3)
+        # 3 distinct slides + unchanged trailing frame
+        frames_seq = [s1, s2, s2, s3, s3, s3, s3]
+        idx_ref = {"i": 0}
+        cmds: list[list[str]] = []
+        clock = {"t": 0.0}
+        real_run = server._run_cmd
+
+        def fake_monotonic() -> float:
+            clock["t"] += 0.25
+            return clock["t"]
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            cmds.append(args)
+            if args[:3] == ["hyprctl", "cursorpos", "-j"]:
+                return SimpleNamespace(stdout='{"x": 100, "y": 100}', stderr="", returncode=0)
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                pos = min(idx_ref["i"], len(frames_seq) - 1)
+                idx_ref["i"] += 1
+                return SimpleNamespace(stdout=frames_seq[pos], stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            deck_dir = Path(tmp) / "deck1"
+            # 1) key="Down", include_initial=True, stop_when_unchanged=True -> 3 frames (no trailing duplicate)
+            frames_seq = [s1, s2, s2, s2, s3, s3, s3, s3, s3]
+            idx_ref["i"] = 0
+            clock["t"] = 0.0
+            cmds.clear()
+            with (
+                mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+                mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
+            ):
+                out_s = server.paginate_and_capture(
+                    key="Down",
+                    max_steps=10,
+                    include_initial=True,
+                    wait_mode="change_then_stable",
+                    stable_ms=200,
+                    stop_when_unchanged=True,
+                    save_dir=str(deck_dir),
+                    filename_prefix="slide_",
+                    image_format="png",
+                )
+            self.assertIsInstance(out_s, str)
+            out = json.loads(out_s)
+            self.assertEqual(out["status"], "ok")
+            self.assertEqual(out["stopped_reason"], "unchanged")
+            self.assertEqual(out["frames_captured"], 3)
+            self.assertEqual(out["steps_executed"], 3)
+            self.assertEqual(len(out["saved_paths"]), 3)
+            self.assertTrue((deck_dir / "slide_0001.png").is_file())
+            self.assertTrue((deck_dir / "slide_0003.png").is_file())
+            self.assertFalse((deck_dir / "slide_0004.png").exists())
+
+            # 2) include_initial=False and max_steps stop
+            deck_dir2 = Path(tmp) / "deck2"
+            frames_seq = [s1, s2, s3]
+            idx_ref["i"] = 0
+            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+                out2 = json.loads(
+                    server.paginate_and_capture(
+                        click=[500, 320],
+                        max_steps=2,
+                        include_initial=False,
+                        wait_mode="fixed",
+                        settle_ms=10,
+                        save_dir=str(deck_dir2),
+                    )
+                )
+            self.assertEqual(out2["stopped_reason"], "max_steps")
+            self.assertEqual(out2["frames_captured"], 2)
+            self.assertEqual(out2["steps_executed"], 2)
+            self.assertEqual(out2["frames"][0]["pagination_step"], 1)
+
+            # 3) click_text trigger + trigger validation
+            frames_seq = [s1, s2]
+            idx_ref["i"] = 0
+            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+                out3 = json.loads(
+                    server.paginate_and_capture(
+                        click_text="Next",
+                        max_steps=1,
+                        wait_mode="fixed",
+                        settle_ms=10,
+                        save_dir=str(Path(tmp) / "deck3"),
+                    )
+                )
+            self.assertEqual(out3["status"], "ok")
+            self.assertEqual(out3["frames_captured"], 2)
+
+            with self.assertRaises(ValueError):
+                server.paginate_and_capture()
+            with self.assertRaises(ValueError):
+                server.paginate_and_capture(key="Down", click=[10, 20])
+            with self.assertRaises(ValueError):
+                server.paginate_and_capture(key="Down", max_steps=201)
+
+            # 4) Mid-loop abort on STOP_FILE after 2 frames returns partial saved_paths
+            abort_dir = Path(tmp) / "deck_abort"
+            frames_seq = [s1, s2, s3]
+            idx_ref["i"] = 0
+            key_count = {"n": 0}
+
+            def abort_run(
+                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+            ) -> SimpleNamespace:
+                if args[:2] == ["ydotool", "key"]:
+                    key_count["n"] += 1
+                    if key_count["n"] == 2:
+                        self.stop_file.touch()
+                return fake_run(args, binary=binary, check=check, input_data=input_data)
+
+            with mock.patch.object(server, "_run_cmd", side_effect=abort_run):
+                out_abort = json.loads(
+                    server.paginate_and_capture(
+                        key="Right",
+                        max_steps=5,
+                        wait_mode="fixed",
+                        settle_ms=10,
+                        save_dir=str(abort_dir),
+                    )
+                )
+            self.assertEqual(out_abort["status"], "ABORTED_BY_USER")
+            self.assertEqual(out_abort["stopped_reason"], "aborted")
+            self.assertEqual(out_abort["frames_captured"], 2)
+            self.assertEqual(len(out_abort["saved_paths"]), 2)
+            self.assertTrue(Path(out_abort["saved_paths"][0]).is_file())
+            self.assertTrue(Path(out_abort["saved_paths"][1]).is_file())
+            self.stop_file.unlink()
+
+            # 5) Mid-poll session lock returns partial saved_paths and status="SESSION_LOCKED"
+            lock_dir = Path(tmp) / "deck_lock"
+            frames_seq = [s1, s2]
+            idx_ref["i"] = 0
+            lock_state = {"locked": False}
+
+            def lock_check() -> tuple[str, str]:
+                return ("locked", "compositor_session_lock") if lock_state["locked"] else ("unlocked", "compositor_unlocked")
+
+            def lock_run(
+                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+            ) -> SimpleNamespace:
+                if args[:2] == ["ydotool", "key"]:
+                    lock_state["locked"] = True
+                return fake_run(args, binary=binary, check=check, input_data=input_data)
+
+            with (
+                mock.patch.object(server, "_check_hyprland_lock_state", side_effect=lock_check),
+                mock.patch.object(server, "_run_cmd", side_effect=lock_run),
+            ):
+                out_lock = json.loads(
+                    server.paginate_and_capture(
+                        key="Down",
+                        max_steps=5,
+                        wait_mode="stable",
+                        save_dir=str(lock_dir),
+                    )
+                )
+            self.assertEqual(out_lock["status"], "SESSION_LOCKED")
+            self.assertEqual(out_lock["stopped_reason"], "session_locked")
+            self.assertEqual(out_lock["frames_captured"], 1)
+            self.assertEqual(len(out_lock["saved_paths"]), 1)
+
+    def test_run_actions_mid_macro_screenshot_and_save_path(self) -> None:
+        raw_png = _make_png(800, 600)
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "step1.png"
+            p2 = Path(tmp) / "step2.webp"
+            p_post = Path(tmp) / "post.jpg"
+
+            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+                res_plain = server.run_actions(
+                    steps=[
+                        {"action": "key", "key": "Down"},
+                        {"action": "screenshot", "save_path": str(p1), "region": [10, 20, 400, 300]},
+                        {"action": "key", "key": "Down"},
+                        {"action": "screenshot", "save_path": str(p2), "preset": "lean"},
+                    ],
+                    screenshot_save_path=str(p_post),
+                )
+                self.assertIsInstance(res_plain, str)
+                data = json.loads(res_plain)
+                self.assertEqual(data["steps_executed"], 4)
+                self.assertEqual(data["results"][1]["action"], "screenshot")
+                self.assertEqual(data["results"][1]["result"]["saved_path"], str(p1.resolve()))
+                self.assertGreater(data["results"][1]["result"]["file_size_bytes"], 0)
+                self.assertEqual(data["results"][3]["result"]["saved_path"], str(p2.resolve()))
+                self.assertEqual(data["screenshot"]["saved_path"], str(p_post.resolve()))
+                self.assertTrue(p1.is_file() and p2.is_file() and p_post.is_file())
+
+                res_with_img = server.run_actions(
+                    steps=[{"action": "screenshot", "save_path": str(p1), "return_image": True}],
+                )
+                self.assertIsInstance(res_with_img, list)
+                self.assertEqual(len(res_with_img), 2)
+
+    def test_small_region_grid_and_scroll_steps_bounds(self) -> None:
+        small_img = Image.new("RGB", (120, 100), (24, 32, 48))
+        gridded = server.draw_coordinate_grid(
+            small_img,
+            origin_x=100,
+            origin_y=200,
+            logical_width=120,
+            logical_height=100,
+            grid_step=25,
+        )
+        self.assertEqual(gridded.size, (120, 100))
+        # Corner interior pixel (2, 2) near (0, 0) must remain untouched (no stacked label pill covering it)
+        self.assertEqual(gridded.getpixel((2, 2)), (24, 32, 48))
+
+        raw_png = _make_png(400, 300)
+
+        def fake_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+            if args[:3] == ["ydotool", "mousemove", "--wheel"]:
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            # 25 allowed without save_dir; 26 rejected
+            r25 = server.scroll_and_capture(steps=25, stop_when_unchanged=True)
+            self.assertIsInstance(r25, list)
+            with self.assertRaises(ValueError) as ctx26:
+                server.scroll_and_capture(steps=26)
+            self.assertIn("25", str(ctx26.exception))
+
+            # 50 allowed with save_dir + return_images=False (default); 51 rejected
+            r50 = json.loads(
+                server.scroll_and_capture(
+                    steps=50,
+                    stop_when_unchanged=True,
+                    save_dir=tmp,
+                )
+            )
+            self.assertEqual(r50["status"], "ok")
+            with self.assertRaises(ValueError) as ctx51:
+                server.scroll_and_capture(steps=51, save_dir=tmp)
+            self.assertIn("50", str(ctx51.exception))
+
+    def test_disk_output_security_hardening(self) -> None:
+        raw_png = _make_png(320, 240)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            real_target = tmp_path / "real.png"
+            real_target.write_bytes(b"original")
+            symlink_file = tmp_path / "link.png"
+            symlink_file.symlink_to(real_target)
+
+            real_dir = tmp_path / "real_dir"
+            real_dir.mkdir()
+            symlink_dir = tmp_path / "link_dir"
+            symlink_dir.symlink_to(real_dir)
+
+            # 1) Reject non-image extensions and symlink file/dir targets
+            with mock.patch.object(server, "_run_cmd") as run_mock:
+                with self.assertRaises(ValueError):
+                    server.screenshot(save_path=str(tmp_path / "bindings.lua"))
+                with self.assertRaises(ValueError):
+                    server.screenshot(save_path=str(symlink_file))
+                with self.assertRaises(ValueError):
+                    server.screenshot(save_path=str(symlink_dir / "out.png"))
+                with self.assertRaises(ValueError):
+                    server.paginate_and_capture(key="Down", save_dir=str(symlink_dir))
+                with self.assertRaises(ValueError):
+                    server.scroll_and_capture(steps=1, save_dir=str(symlink_dir))
+                run_mock.assert_not_called()
+            self.assertEqual(real_target.read_bytes(), b"original")
+
+            # 2) Stopped / locked paginate_and_capture must NOT create save_dir
+            nonexistent_dir = tmp_path / "should_not_exist"
+            self.stop_file.touch()
+            with mock.patch.object(server, "_run_cmd") as run_mock:
+                pag_stopped = json.loads(
+                    server.paginate_and_capture(key="Down", save_dir=str(nonexistent_dir))
+                )
+                self.assertEqual(pag_stopped["status"], "ABORTED_BY_USER")
+                self.assertFalse(nonexistent_dir.exists())
+
+                # 3) screenshot(save_path=...) blocks disk writes when kill-switch is active
+                disk_shot = tmp_path / "blocked.png"
+                self.assertEqual(server.screenshot(save_path=str(disk_shot)), "ABORTED_BY_USER")
+                self.assertFalse(disk_shot.exists())
+                run_mock.assert_not_called()
+
+                # Read-only in-memory screenshot(after_ms=0) still works while stopped
+                def ro_run(
+                    args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+                ) -> SimpleNamespace:
+                    if args[:3] == ["hyprctl", "monitors", "-j"]:
+                        return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+                    if args[0] == "grim":
+                        return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+                    raise AssertionError(f"Unexpected command: {args}")
+
+                with mock.patch.object(server, "_run_cmd", side_effect=ro_run):
+                    ro_res = server.screenshot(after_ms=0)
+                    self.assertIsInstance(ro_res, list)
+            self.stop_file.unlink()
+
+            with mock.patch.object(
+                server,
+                "_check_hyprland_lock_state",
+                return_value=("locked", "compositor_session_lock"),
+            ):
+                pag_locked = json.loads(
+                    server.paginate_and_capture(key="Down", save_dir=str(nonexistent_dir))
+                )
+                self.assertEqual(pag_locked["status"], "SESSION_LOCKED")
+                self.assertFalse(nonexistent_dir.exists())
+
+            # 4) Newly created save_dir gets 0o700 permissions
+            def ok_run(
+                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+            ) -> SimpleNamespace:
+                if args[:3] == ["hyprctl", "monitors", "-j"]:
+                    return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+                if args[0] == "grim":
+                    return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+                return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+            secured_dir = tmp_path / "secure_out"
+            with mock.patch.object(server, "_run_cmd", side_effect=ok_run):
+                server.paginate_and_capture(
+                    key="Down",
+                    max_steps=1,
+                    wait_mode="fixed",
+                    settle_ms=0,
+                    stop_when_unchanged=False,
+                    save_dir=str(secured_dir),
+                )
+            self.assertEqual(stat.S_IMODE(secured_dir.stat().st_mode), 0o700)
+
 
 class TestFastMCPRegistrationAndStdio(unittest.TestCase):
-    def test_in_memory_tool_list(self) -> None:
-        async def _list() -> list[str]:
+    def test_in_memory_tool_list_and_schema_bounds(self) -> None:
+        async def _list():
             async with Client(server.mcp) as client:
-                tools = await client.list_tools()
-                return sorted(t.name for t in tools)
+                return await client.list_tools()
 
-        names = asyncio.run(_list())
+        tools = asyncio.run(_list())
+        names = sorted(t.name for t in tools)
         self.assertEqual(names, ALL_TOOL_NAMES)
+        by_name = {t.name: t for t in tools}
+        sc_steps_schema = by_name["scroll_and_capture"].inputSchema["properties"]["steps"]
+        self.assertEqual(sc_steps_schema.get("minimum"), 1)
+        self.assertEqual(sc_steps_schema.get("maximum"), 50)
+        pag_steps_schema = by_name["paginate_and_capture"].inputSchema["properties"]["max_steps"]
+        self.assertEqual(pag_steps_schema.get("minimum"), 1)
+        self.assertEqual(pag_steps_schema.get("maximum"), 200)
 
     def test_fastmcp_client_dual_return_serialization(self) -> None:
         raw_png = _make_png(1280, 720)
@@ -1891,9 +2561,72 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                 self.assertEqual([type(c).__name__ for c in r_sc_stitch.content], ["ImageContent", "TextContent"])
                 self.assertEqual(r_sc_stitch.content[0].mime_type, "image/webp")
 
+                # New v1.8.0 tools and disk-output serialization
+                r_read = await client.call_tool("read_text", {})
+                self.assertEqual([type(c).__name__ for c in r_read.content], ["TextContent"])
+
+                disk_dir = Path(tmp) / "client_disk"
+                r_ss_disk = await client.call_tool(
+                    "screenshot",
+                    {"save_path": str(disk_dir / "shot.jpg")},
+                )
+                self.assertEqual([type(c).__name__ for c in r_ss_disk.content], ["TextContent"])
+                self.assertTrue((disk_dir / "shot.jpg").is_file())
+
+                r_ss_disk_img = await client.call_tool(
+                    "screenshot",
+                    {"save_path": str(disk_dir / "shot2.jpg"), "return_image": True},
+                )
+                self.assertEqual([type(c).__name__ for c in r_ss_disk_img.content], ["ImageContent", "TextContent"])
+
+                r_wf_disk = await client.call_tool(
+                    "wait_for",
+                    {"mode": "stable", "stable_ms": 0, "screenshot_save_path": str(disk_dir / "wf.png")},
+                )
+                self.assertEqual([type(c).__name__ for c in r_wf_disk.content], ["TextContent"])
+                self.assertTrue((disk_dir / "wf.png").is_file())
+
+                r_ra_ss = await client.call_tool(
+                    "run_actions",
+                    {"steps": [{"action": "screenshot", "save_path": str(disk_dir / "mid.webp")}]},
+                )
+                self.assertEqual([type(c).__name__ for c in r_ra_ss.content], ["TextContent"])
+                self.assertTrue((disk_dir / "mid.webp").is_file())
+
+                r_sc_disk = await client.call_tool(
+                    "scroll_and_capture",
+                    {"direction": "down", "amount": 2, "steps": 1, "stop_when_unchanged": False, "save_dir": str(disk_dir / "sc")},
+                )
+                self.assertEqual([type(c).__name__ for c in r_sc_disk.content], ["TextContent"])
+
+                r_pag_disk = await client.call_tool(
+                    "paginate_and_capture",
+                    {"key": "Down", "max_steps": 1, "wait_mode": "fixed", "settle_ms": 0, "stop_when_unchanged": False, "save_dir": str(disk_dir / "pag")},
+                )
+                self.assertEqual([type(c).__name__ for c in r_pag_disk.content], ["TextContent"])
+
+                r_pag_imgs = await client.call_tool(
+                    "paginate_and_capture",
+                    {"key": "Down", "max_steps": 1, "wait_mode": "fixed", "settle_ms": 0, "stop_when_unchanged": False, "return_images": True},
+                )
+                self.assertEqual(
+                    [type(c).__name__ for c in r_pag_imgs.content],
+                    ["ImageContent", "ImageContent", "TextContent"],
+                )
+
         with tempfile.TemporaryDirectory() as tmp:
             stop_f = Path(tmp) / "stop"
             state_f = Path(tmp) / "state.json"
+            fake_run_with_tess = fake_run
+            real_run_fn = server._run_cmd
+
+            def fake_run_tess(
+                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+            ) -> SimpleNamespace:
+                if args[0] == "tesseract":
+                    return real_run_fn(args, binary=binary, check=check, input_data=input_data)
+                return fake_run_with_tess(args, binary=binary, check=check, input_data=input_data)
+
             with (
                 mock.patch.object(server, "STOP_FILE", stop_f),
                 mock.patch.object(server, "STATE_FILE", state_f),
@@ -1910,7 +2643,7 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                     "_check_logind_lock_state",
                     return_value=("unlocked", "logind_unlocked"),
                 ),
-                mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+                mock.patch.object(server, "_run_cmd", side_effect=fake_run_tess),
             ):
                 server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
                 asyncio.run(_exercise())
@@ -1931,6 +2664,7 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                     async with Client(server.mcp) as client:
                         for tname, tparams in (
                             ("screenshot", {}),
+                            ("read_text", {}),
                             ("move_and_click", {"x": 200, "y": 200}),
                             ("wait_for", {"mode": "stable"}),
                             ("scroll_and_capture", {"direction": "down", "amount": 1, "steps": 1}),
@@ -1938,6 +2672,9 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                             res = await client.call_tool(tname, tparams)
                             self.assertEqual([type(c).__name__ for c in res.content], ["TextContent"])
                             self.assertEqual(res.content[0].text, expected)
+                        res_pag = await client.call_tool("paginate_and_capture", {"key": "Down"})
+                        self.assertEqual([type(c).__name__ for c in res_pag.content], ["TextContent"])
+                        self.assertEqual(json.loads(res_pag.content[0].text)["status"], expected)
 
                 with mock.patch.object(
                     server,
@@ -2553,6 +3290,7 @@ class TestSessionLockEnforcement(unittest.TestCase):
                 server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
                 self.assertEqual(server.screenshot(after_ms=0), expected, msg=mode_label)
                 self.assertEqual(server.screenshot(window="0xaaa111"), expected, msg=mode_label)
+                self.assertEqual(server.read_text(), expected, msg=mode_label)
                 self.assertEqual(server.find_text("Submit"), expected, msg=mode_label)
                 self.assertEqual(server.wait_for(mode="stable"), expected, msg=mode_label)
                 self.assertEqual(server.move_and_click(100, 200), expected, msg=mode_label)
@@ -2563,6 +3301,9 @@ class TestSessionLockEnforcement(unittest.TestCase):
                 self.assertEqual(server.hotkey("SUPER", "K"), expected, msg=mode_label)
                 self.assertEqual(server.scroll("down", 5), expected, msg=mode_label)
                 self.assertEqual(server.scroll_and_capture("down", 5, steps=2), expected, msg=mode_label)
+                pag_lock = json.loads(server.paginate_and_capture(key="Down"))
+                self.assertEqual(pag_lock["status"], expected, msg=mode_label)
+                self.assertEqual(pag_lock["stopped_reason"], "session_locked", msg=mode_label)
                 self.assertEqual(server.click_and_type(100, 200, "hi"), expected, msg=mode_label)
                 self.assertEqual(server.switch_workspace("1"), expected, msg=mode_label)
                 self.assertEqual(server.focus_window(window_class="brave"), expected, msg=mode_label)
