@@ -186,13 +186,6 @@ class TestMultiMonitorAndGeometry(unittest.TestCase):
 
 
 class TestPhysicsAndKeyHelpers(unittest.TestCase):
-    def test_click_offset_bounds(self) -> None:
-        for _ in range(50):
-            tx, ty = server.pick_click_offset(100, 200)
-            dist = math.hypot(tx - 100, ty - 200)
-            self.assertGreaterEqual(dist, 2.0)
-            self.assertLessEqual(dist, 5.0)
-
     def test_bezier_path_endpoints_and_timing(self) -> None:
         path = server.generate_bezier_path((10, 20), (810, 620))
         self.assertGreaterEqual(len(path), 12)
@@ -228,22 +221,6 @@ class TestPhysicsAndKeyHelpers(unittest.TestCase):
             server.build_ydotool_key_args(47, [29, 42]),
             ["ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"],
         )
-
-    def test_should_apply_click_offset_rules(self) -> None:
-        brave = {"class": "brave-origin", "initialClass": "brave-origin", "at": [12, 42], "size": [1896, 1026]}
-        non_browser = {"class": "antigravity", "initialClass": "antigravity", "at": [12, 42], "size": [1896, 1026]}
-
-        self.assertEqual(server.should_apply_click_offset(100, 100, True, None, non_browser), (True, "explicitly_enabled"))
-        self.assertEqual(server.should_apply_click_offset(500, 500, False, 80, brave), (False, "explicitly_disabled"))
-
-        self.assertEqual(server.should_apply_click_offset(500, 500, None, 80, non_browser), (False, "non_browser_window"))
-        self.assertEqual(server.should_apply_click_offset(99, 13, None, 40, brave), (False, "outside_browser_window"))
-        self.assertEqual(server.should_apply_click_offset(500, 500, None, None, brave), (False, "target_size_unspecified"))
-        self.assertEqual(
-            server.should_apply_click_offset(500, 500, None, 20, brave),
-            (False, f"target_below_threshold_{server.SAFE_OFFSET_THRESHOLD_PX}px"),
-        )
-        self.assertEqual(server.should_apply_click_offset(500, 500, None, 28, brave), (True, "browser_safe_target"))
 
 
 class TestHyprlandSocketIPCAndErrors(unittest.TestCase):
@@ -417,11 +394,15 @@ class TestToolsWithMocks(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.stop_file = Path(self.tmp_dir.name) / "stop"
         self.state_file = Path(self.tmp_dir.name) / "state.json"
+        self.capture_dir = Path(self.tmp_dir.name) / "captures"
+        clean_env = {k: v for k, v in os.environ.items() if k != "AGENT_CONTROL_ALLOW_OVERWRITE"}
 
         server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
         self.patches = [
+            mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch.object(server, "STOP_FILE", self.stop_file),
             mock.patch.object(server, "STATE_FILE", self.state_file),
+            mock.patch.object(server, "CAPTURE_DIR", self.capture_dir),
             mock.patch.object(server, "_hypr_socket_path", return_value=None),
             mock.patch.object(server, "_notify_shell"),
             mock.patch.object(server.time, "sleep"),
@@ -572,7 +553,7 @@ class TestToolsWithMocks(unittest.TestCase):
         self.assertEqual(res, "ABORTED_BY_USER")
         self.assertEqual(scroll_calls, 2)
 
-    def test_move_and_click_buttons_and_offset_gating(self) -> None:
+    def test_move_and_click_buttons_and_exact_coordinates(self) -> None:
         for btn, hex_code in (("left", "0xC0"), ("right", "0xC1"), ("middle", "0xC2")):
             cmds: list[list[str]] = []
 
@@ -584,55 +565,24 @@ class TestToolsWithMocks(unittest.TestCase):
                     return SimpleNamespace(stdout='{"x": 100, "y": 100}', stderr="", returncode=0)
                 if args[:3] == ["hyprctl", "monitors", "-j"]:
                     return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
-                if args[:3] == ["hyprctl", "activewindow", "-j"]:
-                    return SimpleNamespace(stdout="{}", stderr="", returncode=0)
                 return SimpleNamespace(stdout="ok", stderr="", returncode=0)
 
             with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
                 res = json.loads(server.move_and_click(500, 400, button=btn, double_click=True))
 
             self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["clicked"], {"x": 500, "y": 400})
+            self.assertNotIn("click_offset_applied", res)
             click_cmds = [c for c in cmds if c[0] == "ydotool"]
             self.assertEqual(click_cmds, [["ydotool", "click", hex_code], ["ydotool", "click", hex_code]])
+            move_cmds = [c for c in cmds if c[:2] == ["hyprctl", "dispatch"] and "cursor.move" in c[2]]
+            self.assertIn("500", move_cmds[-1][2])
+            self.assertIn("400", move_cmds[-1][2])
 
-        brave_win = {"class": "brave-origin", "initialClass": "brave-origin", "at": [12, 42], "size": [1896, 1026]}
-        non_browser_win = {"class": "com.mitchellh.ghostty", "initialClass": "com.mitchellh.ghostty", "at": [12, 42], "size": [1896, 1026]}
-
-        def make_fake_run(win_payload: dict):
-            def fake_run(
-                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
-            ) -> SimpleNamespace:
-                if args[:3] == ["hyprctl", "cursorpos", "-j"]:
-                    return SimpleNamespace(stdout='{"x": 100, "y": 100}', stderr="", returncode=0)
-                if args[:3] == ["hyprctl", "activewindow", "-j"]:
-                    return SimpleNamespace(stdout=json.dumps(win_payload), stderr="", returncode=0)
-                if args[:3] == ["hyprctl", "monitors", "-j"]:
-                    return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
-                return SimpleNamespace(stdout="ok", stderr="", returncode=0)
-            return fake_run
-
-        with mock.patch.object(server, "_run_cmd", side_effect=make_fake_run(brave_win)):
-            res = json.loads(server.move_and_click(500, 400, target_size=40))
-        self.assertTrue(res["click_offset_applied"])
-        self.assertEqual(res["click_offset_reason"], "browser_safe_target")
-
-        with mock.patch.object(server, "_run_cmd", side_effect=make_fake_run(brave_win)):
-            res = json.loads(server.move_and_click(99, 13, target_size=40))
-        self.assertFalse(res["click_offset_applied"])
-        self.assertEqual(res["clicked"], {"x": 99, "y": 13})
-
-        with mock.patch.object(server, "_run_cmd", side_effect=make_fake_run(non_browser_win)):
-            res = json.loads(server.move_and_click(500, 400, target_size=60))
-        self.assertFalse(res["click_offset_applied"])
-        self.assertEqual(res["clicked"], {"x": 500, "y": 400})
-
-        with mock.patch.object(server, "_run_cmd", side_effect=make_fake_run(brave_win)):
-            res = json.loads(server.move_and_click(500, 400, click_offset=False, target_size=80))
-        self.assertFalse(res["click_offset_applied"])
-
-        with mock.patch.object(server, "_run_cmd", side_effect=make_fake_run(non_browser_win)):
-            res = json.loads(server.move_and_click(500, 400, click_offset=True))
-        self.assertTrue(res["click_offset_applied"])
+        with self.assertRaises(TypeError):
+            server.move_and_click(500, 400, click_offset=True)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            server.move_and_click(500, 400, target_size=40)  # type: ignore[call-arg]
 
     def test_type_text_ydotool_punctuation_and_non_ascii(self) -> None:
         calls: list[tuple[list[str], object]] = []
@@ -840,6 +790,8 @@ class TestToolsWithMocks(unittest.TestCase):
         self.assertFalse(state["agent_stopped"])
         self.assertEqual(state["server"]["version"], server.SERVER_VERSION)
         self.assertFalse(state["server"]["stale"])
+        self.assertEqual(state["server"]["capture_dir"], str(self.capture_dir.resolve()))
+        self.assertFalse(state["server"]["allow_overwrite"])
         self.assertIn("pid", state["server"])
 
     def test_screenshot_region_jpeg_and_grid(self) -> None:
@@ -2035,70 +1987,75 @@ class TestToolsWithMocks(unittest.TestCase):
                 return SimpleNamespace(stdout="", stderr="", returncode=0)
             raise AssertionError(f"Unexpected command: {args}")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = Path(tmp) / "nested" / "shots"
-            p_webp = out_dir / "cap.webp"
-            p_png = out_dir / "cap_with_img.png"
-            p_wait = out_dir / "wait_done.jpg"
-            scroll_dir = Path(tmp) / "scroll_frames"
+        out_dir = self.capture_dir / "nested" / "shots"
+        p_webp = out_dir / "cap.webp"
+        p_png = out_dir / "cap_with_img.png"
+        p_wait = out_dir / "wait_done.jpg"
+        scroll_dir = self.capture_dir / "scroll_frames"
 
-            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
-                # 1) screenshot(save_path=...) omits image by default, creates dirs, infers webp
-                ss_str = server.screenshot(save_path=str(p_webp))
-                self.assertIsInstance(ss_str, str)
-                ss_meta = json.loads(ss_str)
-                self.assertEqual(ss_meta["saved_path"], str(p_webp.resolve()))
-                self.assertEqual(ss_meta["image_format"], "webp")
-                self.assertTrue(p_webp.is_file())
-                with Image.open(p_webp) as im:
-                    self.assertEqual(im.format, "WEBP")
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            # 1) screenshot(save_path=...) omits image by default, creates dirs, infers webp
+            ss_str = server.screenshot(save_path=str(p_webp))
+            self.assertIsInstance(ss_str, str)
+            ss_meta = json.loads(ss_str)
+            self.assertEqual(ss_meta["saved_path"], str(p_webp.resolve()))
+            self.assertEqual(ss_meta["image_format"], "webp")
+            self.assertTrue(p_webp.is_file())
+            with Image.open(p_webp) as im:
+                self.assertEqual(im.format, "WEBP")
 
-                # 2) screenshot(save_path=..., return_image=True) both writes file and returns image
-                ss_both = server.screenshot(save_path=str(p_png), return_image=True)
-                self.assertIsInstance(ss_both, list)
-                img_obj, meta_both_s = ss_both
-                meta_both = json.loads(meta_both_s)
-                self.assertEqual(meta_both["image_format"], "png")
-                self.assertEqual(p_png.read_bytes(), img_obj.data)
+            # 1b) Relative save_path resolves cleanly inside CAPTURE_DIR
+            rel_str = server.screenshot(save_path="rel/shot.webp")
+            rel_meta = json.loads(rel_str)
+            self.assertEqual(rel_meta["saved_path"], str((self.capture_dir / "rel" / "shot.webp").resolve()))
+            self.assertTrue((self.capture_dir / "rel" / "shot.webp").is_file())
 
-                # 3) wait_for(screenshot_save_path=...) omits image unless return_screenshot=True
-                wf_str = server.wait_for(mode="stable", stable_ms=0, screenshot_save_path=str(p_wait))
-                self.assertIsInstance(wf_str, str)
-                wf_meta = json.loads(wf_str)
-                self.assertEqual(wf_meta["screenshot"]["saved_path"], str(p_wait.resolve()))
-                self.assertTrue(p_wait.is_file())
+            # 2) screenshot(save_path=..., return_image=True) both writes file and returns image
+            ss_both = server.screenshot(save_path=str(p_png), return_image=True)
+            self.assertIsInstance(ss_both, list)
+            img_obj, meta_both_s = ss_both
+            meta_both = json.loads(meta_both_s)
+            self.assertEqual(meta_both["image_format"], "png")
+            self.assertEqual(p_png.read_bytes(), img_obj.data)
 
-                # 4) scroll_and_capture(save_dir=...) writes zero-padded frames and returns plain JSON
-                sc_str = server.scroll_and_capture(
-                    direction="down",
-                    amount=2,
-                    steps=2,
-                    stop_when_unchanged=False,
-                    save_dir=str(scroll_dir),
-                    filename_prefix="page_",
-                    image_format="png",
-                )
-                self.assertIsInstance(sc_str, str)
-                sc_meta = json.loads(sc_str)
-                self.assertEqual(len(sc_meta["saved_paths"]), 3)
-                self.assertTrue((scroll_dir / "page_0001.png").is_file())
-                self.assertTrue((scroll_dir / "page_0003.png").is_file())
+            # 3) wait_for(screenshot_save_path=...) omits image unless return_screenshot=True
+            wf_str = server.wait_for(mode="stable", stable_ms=0, screenshot_save_path=str(p_wait))
+            self.assertIsInstance(wf_str, str)
+            wf_meta = json.loads(wf_str)
+            self.assertEqual(wf_meta["screenshot"]["saved_path"], str(p_wait.resolve()))
+            self.assertTrue(p_wait.is_file())
 
-                # 5) scroll_and_capture(stitch=True, save_dir=...) writes stitched file
-                sc_stitch_str = server.scroll_and_capture(
-                    direction="down",
-                    amount=2,
-                    steps=1,
-                    stitch=True,
-                    stop_when_unchanged=False,
-                    save_dir=str(scroll_dir),
-                    filename_prefix="panel_",
-                    image_format="webp",
-                )
-                self.assertIsInstance(sc_stitch_str, str)
-                sc_stitch_meta = json.loads(sc_stitch_str)
-                self.assertTrue((scroll_dir / "panel_stitched.webp").is_file())
-                self.assertEqual(sc_stitch_meta["saved_paths"], [str((scroll_dir / "panel_stitched.webp").resolve())])
+            # 4) scroll_and_capture(save_dir=...) writes zero-padded frames and returns plain JSON
+            sc_str = server.scroll_and_capture(
+                direction="down",
+                amount=2,
+                steps=2,
+                stop_when_unchanged=False,
+                save_dir="scroll_frames",
+                filename_prefix="page_",
+                image_format="png",
+            )
+            self.assertIsInstance(sc_str, str)
+            sc_meta = json.loads(sc_str)
+            self.assertEqual(len(sc_meta["saved_paths"]), 3)
+            self.assertTrue((scroll_dir / "page_0001.png").is_file())
+            self.assertTrue((scroll_dir / "page_0003.png").is_file())
+
+            # 5) scroll_and_capture(stitch=True, save_dir=...) writes stitched file
+            sc_stitch_str = server.scroll_and_capture(
+                direction="down",
+                amount=2,
+                steps=1,
+                stitch=True,
+                stop_when_unchanged=False,
+                save_dir=str(scroll_dir),
+                filename_prefix="panel_",
+                image_format="webp",
+            )
+            self.assertIsInstance(sc_stitch_str, str)
+            sc_stitch_meta = json.loads(sc_stitch_str)
+            self.assertTrue((scroll_dir / "panel_stitched.webp").is_file())
+            self.assertEqual(sc_stitch_meta["saved_paths"], [str((scroll_dir / "panel_stitched.webp").resolve())])
 
     def test_paginate_and_capture_triggers_stop_and_abort(self) -> None:
         from PIL import ImageDraw, ImageFont
@@ -2145,147 +2102,147 @@ class TestToolsWithMocks(unittest.TestCase):
                 return real_run(args, binary=binary, check=check, input_data=input_data)
             return SimpleNamespace(stdout="ok", stderr="", returncode=0)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            deck_dir = Path(tmp) / "deck1"
-            # 1) key="Down", include_initial=True, stop_when_unchanged=True -> 3 frames (no trailing duplicate)
-            frames_seq = [s1, s2, s2, s2, s3, s3, s3, s3, s3]
-            idx_ref["i"] = 0
-            clock["t"] = 0.0
-            cmds.clear()
-            with (
-                mock.patch.object(server, "_run_cmd", side_effect=fake_run),
-                mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
-            ):
-                out_s = server.paginate_and_capture(
+        pag_root = self.capture_dir / "pag"
+        deck_dir = pag_root / "deck1"
+        # 1) key="Down", include_initial=True, stop_when_unchanged=True -> 3 frames (no trailing duplicate)
+        frames_seq = [s1, s2, s2, s2, s3, s3, s3, s3, s3]
+        idx_ref["i"] = 0
+        clock["t"] = 0.0
+        cmds.clear()
+        with (
+            mock.patch.object(server, "_run_cmd", side_effect=fake_run),
+            mock.patch.object(server.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            out_s = server.paginate_and_capture(
+                key="Down",
+                max_steps=10,
+                include_initial=True,
+                wait_mode="change_then_stable",
+                stable_ms=200,
+                stop_when_unchanged=True,
+                save_dir=str(deck_dir),
+                filename_prefix="slide_",
+                image_format="png",
+            )
+        self.assertIsInstance(out_s, str)
+        out = json.loads(out_s)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["stopped_reason"], "unchanged")
+        self.assertEqual(out["frames_captured"], 3)
+        self.assertEqual(out["steps_executed"], 3)
+        self.assertEqual(len(out["saved_paths"]), 3)
+        self.assertTrue((deck_dir / "slide_0001.png").is_file())
+        self.assertTrue((deck_dir / "slide_0003.png").is_file())
+        self.assertFalse((deck_dir / "slide_0004.png").exists())
+
+        # 2) include_initial=False and max_steps stop
+        deck_dir2 = pag_root / "deck2"
+        frames_seq = [s1, s2, s3]
+        idx_ref["i"] = 0
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            out2 = json.loads(
+                server.paginate_and_capture(
+                    click=[500, 320],
+                    max_steps=2,
+                    include_initial=False,
+                    wait_mode="fixed",
+                    settle_ms=10,
+                    save_dir=str(deck_dir2),
+                )
+            )
+        self.assertEqual(out2["stopped_reason"], "max_steps")
+        self.assertEqual(out2["frames_captured"], 2)
+        self.assertEqual(out2["steps_executed"], 2)
+        self.assertEqual(out2["frames"][0]["pagination_step"], 1)
+
+        # 3) click_text trigger + trigger validation
+        frames_seq = [s1, s2]
+        idx_ref["i"] = 0
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            out3 = json.loads(
+                server.paginate_and_capture(
+                    click_text="Next",
+                    max_steps=1,
+                    wait_mode="fixed",
+                    settle_ms=10,
+                    save_dir=str(pag_root / "deck3"),
+                )
+            )
+        self.assertEqual(out3["status"], "ok")
+        self.assertEqual(out3["frames_captured"], 2)
+
+        with self.assertRaises(ValueError):
+            server.paginate_and_capture()
+        with self.assertRaises(ValueError):
+            server.paginate_and_capture(key="Down", click=[10, 20])
+        with self.assertRaises(ValueError):
+            server.paginate_and_capture(key="Down", max_steps=201)
+
+        # 4) Mid-loop abort on STOP_FILE after 2 frames returns partial saved_paths
+        abort_dir = pag_root / "deck_abort"
+        frames_seq = [s1, s2, s3]
+        idx_ref["i"] = 0
+        key_count = {"n": 0}
+
+        def abort_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:2] == ["ydotool", "key"]:
+                key_count["n"] += 1
+                if key_count["n"] == 2:
+                    self.stop_file.touch()
+            return fake_run(args, binary=binary, check=check, input_data=input_data)
+
+        with mock.patch.object(server, "_run_cmd", side_effect=abort_run):
+            out_abort = json.loads(
+                server.paginate_and_capture(
+                    key="Right",
+                    max_steps=5,
+                    wait_mode="fixed",
+                    settle_ms=10,
+                    save_dir=str(abort_dir),
+                )
+            )
+        self.assertEqual(out_abort["status"], "ABORTED_BY_USER")
+        self.assertEqual(out_abort["stopped_reason"], "aborted")
+        self.assertEqual(out_abort["frames_captured"], 2)
+        self.assertEqual(len(out_abort["saved_paths"]), 2)
+        self.assertTrue(Path(out_abort["saved_paths"][0]).is_file())
+        self.assertTrue(Path(out_abort["saved_paths"][1]).is_file())
+        self.stop_file.unlink()
+
+        # 5) Mid-poll session lock returns partial saved_paths and status="SESSION_LOCKED"
+        lock_dir = pag_root / "deck_lock"
+        frames_seq = [s1, s2]
+        idx_ref["i"] = 0
+        lock_state = {"locked": False}
+
+        def lock_check() -> tuple[str, str]:
+            return ("locked", "compositor_session_lock") if lock_state["locked"] else ("unlocked", "compositor_unlocked")
+
+        def lock_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:2] == ["ydotool", "key"]:
+                lock_state["locked"] = True
+            return fake_run(args, binary=binary, check=check, input_data=input_data)
+
+        with (
+            mock.patch.object(server, "_check_hyprland_lock_state", side_effect=lock_check),
+            mock.patch.object(server, "_run_cmd", side_effect=lock_run),
+        ):
+            out_lock = json.loads(
+                server.paginate_and_capture(
                     key="Down",
-                    max_steps=10,
-                    include_initial=True,
-                    wait_mode="change_then_stable",
-                    stable_ms=200,
-                    stop_when_unchanged=True,
-                    save_dir=str(deck_dir),
-                    filename_prefix="slide_",
-                    image_format="png",
+                    max_steps=5,
+                    wait_mode="stable",
+                    save_dir=str(lock_dir),
                 )
-            self.assertIsInstance(out_s, str)
-            out = json.loads(out_s)
-            self.assertEqual(out["status"], "ok")
-            self.assertEqual(out["stopped_reason"], "unchanged")
-            self.assertEqual(out["frames_captured"], 3)
-            self.assertEqual(out["steps_executed"], 3)
-            self.assertEqual(len(out["saved_paths"]), 3)
-            self.assertTrue((deck_dir / "slide_0001.png").is_file())
-            self.assertTrue((deck_dir / "slide_0003.png").is_file())
-            self.assertFalse((deck_dir / "slide_0004.png").exists())
-
-            # 2) include_initial=False and max_steps stop
-            deck_dir2 = Path(tmp) / "deck2"
-            frames_seq = [s1, s2, s3]
-            idx_ref["i"] = 0
-            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
-                out2 = json.loads(
-                    server.paginate_and_capture(
-                        click=[500, 320],
-                        max_steps=2,
-                        include_initial=False,
-                        wait_mode="fixed",
-                        settle_ms=10,
-                        save_dir=str(deck_dir2),
-                    )
-                )
-            self.assertEqual(out2["stopped_reason"], "max_steps")
-            self.assertEqual(out2["frames_captured"], 2)
-            self.assertEqual(out2["steps_executed"], 2)
-            self.assertEqual(out2["frames"][0]["pagination_step"], 1)
-
-            # 3) click_text trigger + trigger validation
-            frames_seq = [s1, s2]
-            idx_ref["i"] = 0
-            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
-                out3 = json.loads(
-                    server.paginate_and_capture(
-                        click_text="Next",
-                        max_steps=1,
-                        wait_mode="fixed",
-                        settle_ms=10,
-                        save_dir=str(Path(tmp) / "deck3"),
-                    )
-                )
-            self.assertEqual(out3["status"], "ok")
-            self.assertEqual(out3["frames_captured"], 2)
-
-            with self.assertRaises(ValueError):
-                server.paginate_and_capture()
-            with self.assertRaises(ValueError):
-                server.paginate_and_capture(key="Down", click=[10, 20])
-            with self.assertRaises(ValueError):
-                server.paginate_and_capture(key="Down", max_steps=201)
-
-            # 4) Mid-loop abort on STOP_FILE after 2 frames returns partial saved_paths
-            abort_dir = Path(tmp) / "deck_abort"
-            frames_seq = [s1, s2, s3]
-            idx_ref["i"] = 0
-            key_count = {"n": 0}
-
-            def abort_run(
-                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
-            ) -> SimpleNamespace:
-                if args[:2] == ["ydotool", "key"]:
-                    key_count["n"] += 1
-                    if key_count["n"] == 2:
-                        self.stop_file.touch()
-                return fake_run(args, binary=binary, check=check, input_data=input_data)
-
-            with mock.patch.object(server, "_run_cmd", side_effect=abort_run):
-                out_abort = json.loads(
-                    server.paginate_and_capture(
-                        key="Right",
-                        max_steps=5,
-                        wait_mode="fixed",
-                        settle_ms=10,
-                        save_dir=str(abort_dir),
-                    )
-                )
-            self.assertEqual(out_abort["status"], "ABORTED_BY_USER")
-            self.assertEqual(out_abort["stopped_reason"], "aborted")
-            self.assertEqual(out_abort["frames_captured"], 2)
-            self.assertEqual(len(out_abort["saved_paths"]), 2)
-            self.assertTrue(Path(out_abort["saved_paths"][0]).is_file())
-            self.assertTrue(Path(out_abort["saved_paths"][1]).is_file())
-            self.stop_file.unlink()
-
-            # 5) Mid-poll session lock returns partial saved_paths and status="SESSION_LOCKED"
-            lock_dir = Path(tmp) / "deck_lock"
-            frames_seq = [s1, s2]
-            idx_ref["i"] = 0
-            lock_state = {"locked": False}
-
-            def lock_check() -> tuple[str, str]:
-                return ("locked", "compositor_session_lock") if lock_state["locked"] else ("unlocked", "compositor_unlocked")
-
-            def lock_run(
-                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
-            ) -> SimpleNamespace:
-                if args[:2] == ["ydotool", "key"]:
-                    lock_state["locked"] = True
-                return fake_run(args, binary=binary, check=check, input_data=input_data)
-
-            with (
-                mock.patch.object(server, "_check_hyprland_lock_state", side_effect=lock_check),
-                mock.patch.object(server, "_run_cmd", side_effect=lock_run),
-            ):
-                out_lock = json.loads(
-                    server.paginate_and_capture(
-                        key="Down",
-                        max_steps=5,
-                        wait_mode="stable",
-                        save_dir=str(lock_dir),
-                    )
-                )
-            self.assertEqual(out_lock["status"], "SESSION_LOCKED")
-            self.assertEqual(out_lock["stopped_reason"], "session_locked")
-            self.assertEqual(out_lock["frames_captured"], 1)
-            self.assertEqual(len(out_lock["saved_paths"]), 1)
+            )
+        self.assertEqual(out_lock["status"], "SESSION_LOCKED")
+        self.assertEqual(out_lock["stopped_reason"], "session_locked")
+        self.assertEqual(out_lock["frames_captured"], 1)
+        self.assertEqual(len(out_lock["saved_paths"]), 1)
 
     def test_run_actions_mid_macro_screenshot_and_save_path(self) -> None:
         raw_png = _make_png(800, 600)
@@ -2299,36 +2256,37 @@ class TestToolsWithMocks(unittest.TestCase):
                 return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
             return SimpleNamespace(stdout="ok", stderr="", returncode=0)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            p1 = Path(tmp) / "step1.png"
-            p2 = Path(tmp) / "step2.webp"
-            p_post = Path(tmp) / "post.jpg"
+        macro_dir = self.capture_dir / "macro"
+        p1 = macro_dir / "step1.png"
+        p1_img = macro_dir / "step1_img.png"
+        p2 = macro_dir / "step2.webp"
+        p_post = macro_dir / "post.jpg"
 
-            with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
-                res_plain = server.run_actions(
-                    steps=[
-                        {"action": "key", "key": "Down"},
-                        {"action": "screenshot", "save_path": str(p1), "region": [10, 20, 400, 300]},
-                        {"action": "key", "key": "Down"},
-                        {"action": "screenshot", "save_path": str(p2), "preset": "lean"},
-                    ],
-                    screenshot_save_path=str(p_post),
-                )
-                self.assertIsInstance(res_plain, str)
-                data = json.loads(res_plain)
-                self.assertEqual(data["steps_executed"], 4)
-                self.assertEqual(data["results"][1]["action"], "screenshot")
-                self.assertEqual(data["results"][1]["result"]["saved_path"], str(p1.resolve()))
-                self.assertGreater(data["results"][1]["result"]["file_size_bytes"], 0)
-                self.assertEqual(data["results"][3]["result"]["saved_path"], str(p2.resolve()))
-                self.assertEqual(data["screenshot"]["saved_path"], str(p_post.resolve()))
-                self.assertTrue(p1.is_file() and p2.is_file() and p_post.is_file())
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+            res_plain = server.run_actions(
+                steps=[
+                    {"action": "key", "key": "Down"},
+                    {"action": "screenshot", "save_path": str(p1), "region": [10, 20, 400, 300]},
+                    {"action": "key", "key": "Down"},
+                    {"action": "screenshot", "save_path": str(p2), "preset": "lean"},
+                ],
+                screenshot_save_path=str(p_post),
+            )
+            self.assertIsInstance(res_plain, str)
+            data = json.loads(res_plain)
+            self.assertEqual(data["steps_executed"], 4)
+            self.assertEqual(data["results"][1]["action"], "screenshot")
+            self.assertEqual(data["results"][1]["result"]["saved_path"], str(p1.resolve()))
+            self.assertGreater(data["results"][1]["result"]["file_size_bytes"], 0)
+            self.assertEqual(data["results"][3]["result"]["saved_path"], str(p2.resolve()))
+            self.assertEqual(data["screenshot"]["saved_path"], str(p_post.resolve()))
+            self.assertTrue(p1.is_file() and p2.is_file() and p_post.is_file())
 
-                res_with_img = server.run_actions(
-                    steps=[{"action": "screenshot", "save_path": str(p1), "return_image": True}],
-                )
-                self.assertIsInstance(res_with_img, list)
-                self.assertEqual(len(res_with_img), 2)
+            res_with_img = server.run_actions(
+                steps=[{"action": "screenshot", "save_path": str(p1_img), "return_image": True}],
+            )
+            self.assertIsInstance(res_with_img, list)
+            self.assertEqual(len(res_with_img), 2)
 
     def test_small_region_grid_and_scroll_steps_bounds(self) -> None:
         small_img = Image.new("RGB", (120, 100), (24, 32, 48))
@@ -2357,7 +2315,8 @@ class TestToolsWithMocks(unittest.TestCase):
                 return SimpleNamespace(stdout="", stderr="", returncode=0)
             return SimpleNamespace(stdout="ok", stderr="", returncode=0)
 
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, "_run_cmd", side_effect=fake_run):
+        sc50_dir = self.capture_dir / "sc50"
+        with mock.patch.object(server, "_run_cmd", side_effect=fake_run):
             # 25 allowed without save_dir; 26 rejected
             r25 = server.scroll_and_capture(steps=25, stop_when_unchanged=True)
             self.assertIsInstance(r25, list)
@@ -2370,107 +2329,149 @@ class TestToolsWithMocks(unittest.TestCase):
                 server.scroll_and_capture(
                     steps=50,
                     stop_when_unchanged=True,
-                    save_dir=tmp,
+                    save_dir=str(sc50_dir),
                 )
             )
             self.assertEqual(r50["status"], "ok")
             with self.assertRaises(ValueError) as ctx51:
-                server.scroll_and_capture(steps=51, save_dir=tmp)
+                server.scroll_and_capture(steps=51, save_dir=str(sc50_dir))
             self.assertIn("50", str(ctx51.exception))
 
     def test_disk_output_security_hardening(self) -> None:
         raw_png = _make_png(320, 240)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            real_target = tmp_path / "real.png"
-            real_target.write_bytes(b"original")
-            symlink_file = tmp_path / "link.png"
-            symlink_file.symlink_to(real_target)
+        def ok_run(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
+            return SimpleNamespace(stdout="ok", stderr="", returncode=0)
 
-            real_dir = tmp_path / "real_dir"
-            real_dir.mkdir()
-            symlink_dir = tmp_path / "link_dir"
-            symlink_dir.symlink_to(real_dir)
+        self.capture_dir.mkdir(parents=True, exist_ok=True)
+        outside_dir = Path(self.tmp_dir.name) / "outside_user_files"
+        outside_dir.mkdir()
+        outside_target = outside_dir / "keep.png"
+        outside_target.write_bytes(b"user-outside-data")
 
-            # 1) Reject non-image extensions and symlink file/dir targets
-            with mock.patch.object(server, "_run_cmd") as run_mock:
-                with self.assertRaises(ValueError):
-                    server.screenshot(save_path=str(tmp_path / "bindings.lua"))
-                with self.assertRaises(ValueError):
-                    server.screenshot(save_path=str(symlink_file))
-                with self.assertRaises(ValueError):
-                    server.screenshot(save_path=str(symlink_dir / "out.png"))
-                with self.assertRaises(ValueError):
-                    server.paginate_and_capture(key="Down", save_dir=str(symlink_dir))
-                with self.assertRaises(ValueError):
-                    server.scroll_and_capture(steps=1, save_dir=str(symlink_dir))
-                run_mock.assert_not_called()
-            self.assertEqual(real_target.read_bytes(), b"original")
+        real_target = self.capture_dir / "real.png"
+        real_target.write_bytes(b"original-inside-data")
+        symlink_file = self.capture_dir / "link.png"
+        symlink_file.symlink_to(real_target)
 
-            # 2) Stopped / locked paginate_and_capture must NOT create save_dir
-            nonexistent_dir = tmp_path / "should_not_exist"
-            self.stop_file.touch()
-            with mock.patch.object(server, "_run_cmd") as run_mock:
-                pag_stopped = json.loads(
-                    server.paginate_and_capture(key="Down", save_dir=str(nonexistent_dir))
-                )
-                self.assertEqual(pag_stopped["status"], "ABORTED_BY_USER")
-                self.assertFalse(nonexistent_dir.exists())
+        real_dir = self.capture_dir / "real_dir"
+        real_dir.mkdir()
+        symlink_dir = self.capture_dir / "link_dir"
+        symlink_dir.symlink_to(real_dir)
 
-                # 3) screenshot(save_path=...) blocks disk writes when kill-switch is active
-                disk_shot = tmp_path / "blocked.png"
-                self.assertEqual(server.screenshot(save_path=str(disk_shot)), "ABORTED_BY_USER")
-                self.assertFalse(disk_shot.exists())
-                run_mock.assert_not_called()
-
-                # Read-only in-memory screenshot(after_ms=0) still works while stopped
-                def ro_run(
-                    args: list[str], binary: bool = False, check: bool = True, input_data: object = None
-                ) -> SimpleNamespace:
-                    if args[:3] == ["hyprctl", "monitors", "-j"]:
-                        return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
-                    if args[0] == "grim":
-                        return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
-                    raise AssertionError(f"Unexpected command: {args}")
-
-                with mock.patch.object(server, "_run_cmd", side_effect=ro_run):
-                    ro_res = server.screenshot(after_ms=0)
-                    self.assertIsInstance(ro_res, list)
-            self.stop_file.unlink()
-
-            with mock.patch.object(
-                server,
-                "_check_hyprland_lock_state",
-                return_value=("locked", "compositor_session_lock"),
+        # 1) Reject paths outside CAPTURE_DIR, '..' traversal, non-image extensions, and symlinks
+        with mock.patch.object(server, "_run_cmd") as run_mock:
+            for bad_path in (
+                str(outside_dir / "escaped.png"),
+                str(outside_target),
+                "../escaped.png",
+                str(self.capture_dir / "sub" / ".." / ".." / "escaped.png"),
+                str(self.capture_dir / "bindings.lua"),
+                str(symlink_file),
+                str(symlink_dir / "out.png"),
             ):
-                pag_locked = json.loads(
-                    server.paginate_and_capture(key="Down", save_dir=str(nonexistent_dir))
-                )
-                self.assertEqual(pag_locked["status"], "SESSION_LOCKED")
-                self.assertFalse(nonexistent_dir.exists())
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for save_path={bad_path}"):
+                    server.screenshot(save_path=bad_path)
+            for bad_dir in (
+                str(outside_dir),
+                "../outside_user_files",
+                str(symlink_dir),
+            ):
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for save_dir={bad_dir}"):
+                    server.paginate_and_capture(key="Down", save_dir=bad_dir)
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for save_dir={bad_dir}"):
+                    server.scroll_and_capture(steps=1, save_dir=bad_dir)
+            run_mock.assert_not_called()
+        self.assertEqual(outside_target.read_bytes(), b"user-outside-data")
+        self.assertEqual(real_target.read_bytes(), b"original-inside-data")
 
-            # 4) Newly created save_dir gets 0o700 permissions
-            def ok_run(
-                args: list[str], binary: bool = False, check: bool = True, input_data: object = None
-            ) -> SimpleNamespace:
-                if args[:3] == ["hyprctl", "monitors", "-j"]:
-                    return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
-                if args[0] == "grim":
-                    return SimpleNamespace(stdout=raw_png, stderr=b"", returncode=0)
-                return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+        # 2) Preserve existing files by default (FileExistsError, original bytes intact)
+        existing_pag_dir = self.capture_dir / "existing_pag"
+        existing_pag_dir.mkdir()
+        existing_frame = existing_pag_dir / "frame_0001.jpg"
+        existing_frame.write_bytes(b"keep-frame-1")
 
-            secured_dir = tmp_path / "secure_out"
+        with mock.patch.object(server, "_run_cmd", side_effect=ok_run):
+            with self.assertRaises(FileExistsError):
+                server.screenshot(save_path=str(real_target))
+            with self.assertRaises(FileExistsError):
+                server.wait_for(mode="stable", stable_ms=0, screenshot_save_path=str(real_target))
+            with self.assertRaises(FileExistsError):
+                server.run_actions(steps=[{"action": "screenshot", "save_path": str(real_target)}])
+            with self.assertRaises(FileExistsError):
+                server.paginate_and_capture(key="Down", save_dir=str(existing_pag_dir))
+            with self.assertRaises(FileExistsError):
+                server.scroll_and_capture(steps=1, save_dir=str(existing_pag_dir))
+        self.assertEqual(real_target.read_bytes(), b"original-inside-data")
+        self.assertEqual(existing_frame.read_bytes(), b"keep-frame-1")
+
+        # 3) AGENT_CONTROL_ALLOW_OVERWRITE=1 authorizes replacement inside CAPTURE_DIR only
+        with (
+            mock.patch.dict(os.environ, {"AGENT_CONTROL_ALLOW_OVERWRITE": "1"}, clear=False),
+            mock.patch.object(server, "_run_cmd", side_effect=ok_run),
+        ):
+            replaced_meta = json.loads(server.screenshot(save_path=str(real_target)))
+            self.assertEqual(replaced_meta["saved_path"], str(real_target.resolve()))
+            self.assertNotEqual(real_target.read_bytes(), b"original-inside-data")
+            # Still blocks outside paths and symlinks even when overwrite is enabled
+            with self.assertRaises(ValueError):
+                server.screenshot(save_path=str(outside_target))
+            with self.assertRaises(ValueError):
+                server.screenshot(save_path=str(symlink_file))
+        self.assertEqual(outside_target.read_bytes(), b"user-outside-data")
+
+        # 4) Stopped / locked paginate_and_capture must NOT create save_dir
+        nonexistent_dir = self.capture_dir / "should_not_exist"
+        self.stop_file.touch()
+        with mock.patch.object(server, "_run_cmd") as run_mock:
+            pag_stopped = json.loads(
+                server.paginate_and_capture(key="Down", save_dir=str(nonexistent_dir))
+            )
+            self.assertEqual(pag_stopped["status"], "ABORTED_BY_USER")
+            self.assertFalse(nonexistent_dir.exists())
+
+            # 5) screenshot(save_path=...) blocks disk writes when kill-switch is active
+            disk_shot = self.capture_dir / "blocked.png"
+            self.assertEqual(server.screenshot(save_path=str(disk_shot)), "ABORTED_BY_USER")
+            self.assertFalse(disk_shot.exists())
+            run_mock.assert_not_called()
+
+            # Read-only in-memory screenshot(after_ms=0) still works while stopped
             with mock.patch.object(server, "_run_cmd", side_effect=ok_run):
-                server.paginate_and_capture(
-                    key="Down",
-                    max_steps=1,
-                    wait_mode="fixed",
-                    settle_ms=0,
-                    stop_when_unchanged=False,
-                    save_dir=str(secured_dir),
-                )
-            self.assertEqual(stat.S_IMODE(secured_dir.stat().st_mode), 0o700)
+                ro_res = server.screenshot(after_ms=0)
+                self.assertIsInstance(ro_res, list)
+        self.stop_file.unlink()
+
+        with mock.patch.object(
+            server,
+            "_check_hyprland_lock_state",
+            return_value=("locked", "compositor_session_lock"),
+        ):
+            pag_locked = json.loads(
+                server.paginate_and_capture(key="Down", save_dir=str(nonexistent_dir))
+            )
+            self.assertEqual(pag_locked["status"], "SESSION_LOCKED")
+            self.assertFalse(nonexistent_dir.exists())
+
+        # 6) Newly created save_dir gets 0o700 permissions
+        secured_dir = self.capture_dir / "secure_out" / "nested"
+        with mock.patch.object(server, "_run_cmd", side_effect=ok_run):
+            server.paginate_and_capture(
+                key="Down",
+                max_steps=1,
+                wait_mode="fixed",
+                settle_ms=0,
+                stop_when_unchanged=False,
+                save_dir=str(secured_dir),
+            )
+        self.assertEqual(stat.S_IMODE(secured_dir.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(secured_dir.stat().st_mode), 0o700)
 
 
 class TestFastMCPRegistrationAndStdio(unittest.TestCase):
@@ -2565,7 +2566,7 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                 r_read = await client.call_tool("read_text", {})
                 self.assertEqual([type(c).__name__ for c in r_read.content], ["TextContent"])
 
-                disk_dir = Path(tmp) / "client_disk"
+                disk_dir = Path(tmp) / "captures" / "client_disk"
                 r_ss_disk = await client.call_tool(
                     "screenshot",
                     {"save_path": str(disk_dir / "shot.jpg")},
@@ -2617,6 +2618,7 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stop_f = Path(tmp) / "stop"
             state_f = Path(tmp) / "state.json"
+            cap_f = Path(tmp) / "captures"
             fake_run_with_tess = fake_run
             real_run_fn = server._run_cmd
 
@@ -2630,6 +2632,7 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
             with (
                 mock.patch.object(server, "STOP_FILE", stop_f),
                 mock.patch.object(server, "STATE_FILE", state_f),
+                mock.patch.object(server, "CAPTURE_DIR", cap_f),
                 mock.patch.object(server, "_hypr_socket_path", return_value=None),
                 mock.patch.object(server, "_notify_shell"),
                 mock.patch.object(server.time, "sleep"),
@@ -2759,6 +2762,34 @@ class TestRuntimeDirPluginIdAndStateSecurity(unittest.TestCase):
         env_no_pid = {k: v for k, v in os.environ.items() if k != "AGENT_CONTROL_PLUGIN_ID"}
         with mock.patch.dict(os.environ, env_no_pid, clear=True):
             self.assertEqual(server._default_plugin_id(), "toastdevv.agent-desktop-control")
+
+        with mock.patch.dict(
+            os.environ,
+            {"AGENT_CONTROL_CAPTURE_DIR": "/tmp/custom-captures", "XDG_CACHE_HOME": "/tmp/cache"},
+            clear=False,
+        ):
+            self.assertEqual(server._default_capture_dir(), Path("/tmp/custom-captures"))
+
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "/tmp/xdg-cache"}, clear=True):
+            self.assertEqual(
+                server._default_capture_dir(),
+                Path("/tmp/xdg-cache/agent-desktop-control/captures"),
+            )
+
+        with mock.patch.dict(os.environ, {"HOME": "/tmp/fakehome"}, clear=True):
+            self.assertEqual(
+                server._default_capture_dir(),
+                Path("/tmp/fakehome/.cache/agent-desktop-control/captures"),
+            )
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(server._allow_overwrite())
+        for truthy in ("1", "true", "TRUE", "yes"):
+            with mock.patch.dict(os.environ, {"AGENT_CONTROL_ALLOW_OVERWRITE": truthy}, clear=True):
+                self.assertTrue(server._allow_overwrite())
+        for falsy in ("0", "false", "no", ""):
+            with mock.patch.dict(os.environ, {"AGENT_CONTROL_ALLOW_OVERWRITE": falsy}, clear=True):
+                self.assertFalse(server._allow_overwrite())
 
     def test_sanitize_and_atomic_state_dir_mode(self) -> None:
         sanitized = server._sanitize_state_text('Click <img src="x">\n\t\x07OK', max_len=32)

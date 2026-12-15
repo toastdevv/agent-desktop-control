@@ -98,6 +98,8 @@ Runtime state is stored with `0700` permissions in `${XDG_RUNTIME_DIR:-/tmp}/age
 ### Environment Overrides
 
 - `AGENT_CONTROL_RUNTIME_DIR`: Override the runtime state directory (defaults to `${XDG_RUNTIME_DIR:-/tmp}/agent-control`).
+- `AGENT_CONTROL_CAPTURE_DIR`: Confine disk screenshot writes (`save_path` / `save_dir`) to this directory (defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/agent-desktop-control/captures`).
+- `AGENT_CONTROL_ALLOW_OVERWRITE`: Set to `1` (`true`/`yes`) to allow replacing existing files inside `AGENT_CONTROL_CAPTURE_DIR` (defaults to disabled, preserving existing files).
 - `AGENT_CONTROL_PLUGIN_ID`: Override the Omarchy shell IPC target ID (defaults to `toastdevv.agent-desktop-control`).
 - `AGENT_CONTROL_VENV_DIR`: Override the external virtualenv path (defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/toastdevv.agent-desktop-control/venv`).
 - `AGENT_CONTROL_GUIDES_DIR`: Override the personal context guides directory (defaults to `${XDG_CONFIG_HOME:-$HOME/.config}/agent-desktop-control/guides`).
@@ -146,7 +148,7 @@ If you automate recurring apps or sites (e.g. CAD tools, web math forms, editors
 
 ---
 
-## Available MCP Tools (`v1.8.0`)
+## Available MCP Tools (`v2.0.0`)
 
 | Category | Tools | What They Do |
 |---|---|---|

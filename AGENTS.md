@@ -4,7 +4,7 @@ Local Python FastMCP stdio server providing OS-level Hyprland (Wayland) desktop 
 
 ## Repository Layout & External Pointers
 - **Omarchy shell bar widget (repo root):** `manifest.json`, `Panel.qml`, `StateModel.js`, `i18n/en.json` — installed to `~/.config/omarchy/plugins/toastdevv.agent-desktop-control/` and enabled in `~/.config/omarchy/shell.json`. Reads `${XDG_RUNTIME_DIR:-/tmp}/agent-control/{stop,state.json}` (overridable via `AGENT_CONTROL_RUNTIME_DIR`), refreshed via `omarchy-shell -q toastdevv.agent-desktop-control refresh` (overridable via `AGENT_CONTROL_PLUGIN_ID`).
-- **MCP server:** `mcp/server.py`, `mcp/test_server.py`, `mcp/requirements.txt`.
+- **MCP server:** `mcp/server.py`, `mcp/test_server.py`, `mcp/requirements.txt`. Disk screenshot outputs (`save_path`/`save_dir`) are confined to `CAPTURE_DIR` (`${XDG_CACHE_HOME:-$HOME/.cache}/agent-desktop-control/captures`, overridable via `AGENT_CONTROL_CAPTURE_DIR`) and preserve existing files unless `AGENT_CONTROL_ALLOW_OVERWRITE=1` is set.
 - **Kill-switch & launcher scripts:** `scripts/stop_agent.sh`, `scripts/reset_agent.sh`, `scripts/run_mcp.sh`.
 - **Consumer skill:** `skills/hyprland-desktop/SKILL.md` and `skills/hyprland-desktop/guides/_AUTHORING.md` (both upstream-owned). Personal app/site user guides and `INDEX.md` live outside the repo and skill tree in `~/.config/agent-desktop-control/guides/` (overridable via `AGENT_CONTROL_GUIDES_DIR`). Never commit personal guides to this repository. Keep Section 6 tool signatures and frontmatter version in sync with `mcp/server.py`.
 - **Bundled Antigravity plugin & Arch packaging:** `antigravity/{plugin.json,mcp_config.json,assets/logo.svg}` and `packaging/{PKGBUILD,agent-desktop-control.install}`.

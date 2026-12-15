@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import errno
 import io
 import json
 import math
@@ -25,7 +26,7 @@ from fastmcp.utilities.types import Image as FastMCPImage
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
 from pydantic import Field
 
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "2.0.0"
 SERVER_FILE = Path(__file__).resolve()
 SERVER_STARTED_AT = int(time.time())
 SERVER_LOADED_MTIME = SERVER_FILE.stat().st_mtime
@@ -47,10 +48,27 @@ def _default_plugin_id() -> str:
     return os.environ.get("AGENT_CONTROL_PLUGIN_ID", "").strip() or DEFAULT_PLUGIN_ID
 
 
+def _default_capture_dir() -> Path:
+    """Resolve the user-configured directory where disk screenshots may be saved."""
+    override = os.environ.get("AGENT_CONTROL_CAPTURE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    cache_base = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base_dir = Path(cache_base).expanduser() if cache_base else (Path.home() / ".cache")
+    return base_dir / "agent-desktop-control" / "captures"
+
+
+def _allow_overwrite() -> bool:
+    """Return True only when the user explicitly authorized overwriting existing capture files."""
+    val = os.environ.get("AGENT_CONTROL_ALLOW_OVERWRITE", "").strip().lower()
+    return val in ("1", "true", "yes")
+
+
 RUNTIME_DIR = _default_runtime_dir()
 STOP_FILE = RUNTIME_DIR / "stop"
 STATE_FILE = RUNTIME_DIR / "state.json"
 PLUGIN_ID = _default_plugin_id()
+CAPTURE_DIR = _default_capture_dir()
 ABORTED_MSG = "ABORTED_BY_USER"
 SESSION_LOCKED_MSG = "SESSION_LOCKED"
 SESSION_LOCK_UNVERIFIABLE_MSG = "SESSION_LOCK_UNVERIFIABLE"
@@ -65,23 +83,7 @@ class _SessionSuspendedError(RuntimeError):
     def __init__(self, reason_code: str) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
-SAFE_OFFSET_THRESHOLD_PX = 28
 
-_BROWSER_CLASS_KEYWORDS = (
-    "brave",
-    "chromium",
-    "chrome",
-    "firefox",
-    "zen",
-    "vivaldi",
-    "librewolf",
-    "floorp",
-    "opera",
-    "helium",
-    "epiphany",
-    "edge",
-    "waterfox",
-)
 
 _TERMINAL_CLASS_KEYWORDS = (
     "ghostty",
@@ -280,8 +282,9 @@ mcp = FastMCP(
         "find_text or click_text (with dark-mode auto-inversion, small-crop 2x upscale, "
         "separator-normalized/fuzzy matching, and region/near/below_text/above_text) to locate targets by OCR, "
         "screenshot(region=..., grid=True, preset='lean') or save_path/save_dir with return_image=False/"
-        "return_images=False for deterministic atomic disk output without image payload bloat, "
-        "fast=True or cadence='minimal' for routine bursts, and stop immediately on "
+        "return_images=False for atomic disk output inside AGENT_CONTROL_CAPTURE_DIR (existing files are "
+        "preserved unless AGENT_CONTROL_ALLOW_OVERWRITE=1), "
+        "fast=True or cadence='minimal' for exact-coordinate bursts, and stop immediately on "
         "ABORTED_BY_USER, SESSION_LOCKED, or SESSION_LOCK_UNVERIFIABLE."
     ),
 )
@@ -1012,65 +1015,6 @@ def _is_terminal_window(active_window: dict[str, Any] | None) -> bool:
         str(win.get(key) or "").lower() for key in ("class", "initialClass")
     )
     return any(kw in win_classes for kw in _TERMINAL_CLASS_KEYWORDS)
-
-
-def should_apply_click_offset(
-    x: int,
-    y: int,
-    click_offset: bool | None,
-    target_size: int | None,
-    active_window: dict[str, Any] | None,
-) -> tuple[bool, str]:
-    """Decide whether to apply the 2-5px random click offset.
-
-    - click_offset=True forces the offset on.
-    - click_offset=False forces exact target coordinates.
-    - click_offset=None (auto) enables the offset only inside a browser window
-      when target_size >= SAFE_OFFSET_THRESHOLD_PX.
-    """
-    if click_offset is True:
-        return True, "explicitly_enabled"
-    if click_offset is False:
-        return False, "explicitly_disabled"
-
-    win = active_window or {}
-    win_classes = " ".join(
-        str(win.get(key) or "").lower() for key in ("class", "initialClass")
-    )
-    if not any(kw in win_classes for kw in _BROWSER_CLASS_KEYWORDS):
-        return False, "non_browser_window"
-
-    at = win.get("at")
-    size = win.get("size")
-    if (
-        isinstance(at, (list, tuple))
-        and len(at) == 2
-        and isinstance(size, (list, tuple))
-        and len(size) == 2
-    ):
-        wx, wy = int(at[0]), int(at[1])
-        ww, wh = int(size[0]), int(size[1])
-        if ww > 0 and wh > 0 and not (wx <= x < wx + ww and wy <= y < wy + wh):
-            return False, "outside_browser_window"
-
-    if target_size is None:
-        return False, "target_size_unspecified"
-    if target_size < SAFE_OFFSET_THRESHOLD_PX:
-        return False, f"target_below_threshold_{SAFE_OFFSET_THRESHOLD_PX}px"
-
-    return True, "browser_safe_target"
-
-
-def pick_click_offset(x: int, y: int) -> tuple[int, int]:
-    """Offset click target by 2 to 5 pixels in a random direction."""
-    candidates = [
-        (dx, dy)
-        for dx in range(-5, 6)
-        for dy in range(-5, 6)
-        if 2.0 <= math.hypot(dx, dy) <= 5.0
-    ]
-    dx, dy = random.choice(candidates)
-    return x + dx, y + dy
 
 
 def resolve_cadence(cadence: str | None, fast: bool = False) -> str:
@@ -2203,40 +2147,97 @@ def _validate_filename_prefix(prefix: str) -> str:
     return clean
 
 
+def _resolve_capture_root() -> Path:
+    """Validate and resolve the user-configured CAPTURE_DIR root."""
+    root_raw = CAPTURE_DIR.expanduser()
+    if root_raw.is_symlink():
+        raise ValueError(f"CAPTURE_DIR must not be a symlink: {root_raw}")
+    if root_raw.exists() and not root_raw.is_dir():
+        raise ValueError(f"CAPTURE_DIR exists and is not a directory: {root_raw}")
+    return root_raw.resolve(strict=False)
+
+
+def _confine_to_capture_root(raw_path_str: str, *, allow_root: bool, label: str) -> Path:
+    """Confine a relative or absolute path strictly inside CAPTURE_DIR with zero symlink traversal."""
+    clean = raw_path_str.strip()
+    if not clean:
+        raise ValueError(f"{label} must not be empty")
+    raw_path = Path(clean).expanduser()
+    if ".." in raw_path.parts:
+        raise ValueError(f"{label} must not contain '..' path segments: {raw_path}")
+
+    root_raw = CAPTURE_DIR.expanduser()
+    root_resolved = _resolve_capture_root()
+
+    if not raw_path.is_absolute():
+        candidate = root_resolved / raw_path
+    elif raw_path.is_relative_to(root_raw):
+        candidate = root_resolved / raw_path.relative_to(root_raw)
+    elif raw_path.is_relative_to(root_resolved):
+        candidate = raw_path
+    else:
+        raise ValueError(
+            f"{label} must stay inside the configured capture directory ({root_resolved}): {raw_path}"
+        )
+
+    rel = candidate.relative_to(root_resolved)
+    cur = root_resolved
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"{label} must not traverse or target a symlink: {cur}")
+
+    resolved = candidate.resolve(strict=False)
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(
+            f"{label} escapes the configured capture directory ({root_resolved}): {raw_path}"
+        )
+    if not allow_root and resolved == root_resolved:
+        raise ValueError(f"{label} must name a file inside {root_resolved}, not the directory itself")
+    return candidate
+
+
 def _validate_save_path(path: str | Path) -> Path:
-    """Validate an image save_path (image extension, non-directory, non-symlink target/parent)."""
-    raw_str = str(path).strip()
-    if not raw_str:
-        raise ValueError("save_path must not be empty")
-    dest = Path(raw_str).expanduser()
+    """Validate a capture save_path (confined to CAPTURE_DIR, image extension, no overwrite unless authorized)."""
+    dest = _confine_to_capture_root(str(path), allow_root=False, label="save_path")
     if dest.suffix.lower() not in _ALLOWED_IMAGE_SUFFIXES:
         raise ValueError(
             f"save_path must use an image extension ({', '.join(_ALLOWED_IMAGE_SUFFIXES)}): {dest}"
         )
-    if dest.is_symlink():
-        raise ValueError(f"save_path must not be a symlink: {dest}")
-    if dest.parent.is_symlink():
-        raise ValueError(f"save_path parent directory must not be a symlink: {dest.parent}")
     if dest.exists() and dest.is_dir():
         raise ValueError(f"save_path points to an existing directory: {dest}")
+    if not _allow_overwrite() and (dest.exists() or dest.is_symlink()):
+        raise FileExistsError(
+            f"Refusing to overwrite existing file {dest}. "
+            "Choose a new path or set AGENT_CONTROL_ALLOW_OVERWRITE=1 to authorize replacement."
+        )
     return dest
 
 
 def _validate_save_dir(save_dir: str) -> Path:
-    """Validate a target output directory without creating it (rejects symlinks and files)."""
-    raw_str = str(save_dir).strip()
-    if not raw_str:
-        raise ValueError("save_dir must not be empty")
-    dest = Path(raw_str).expanduser()
-    if dest.is_symlink():
-        raise ValueError(f"save_dir must not be a symlink: {dest}")
+    """Validate a target output directory confined to CAPTURE_DIR without creating it."""
+    dest = _confine_to_capture_root(str(save_dir), allow_root=True, label="save_dir")
     if dest.exists() and not dest.is_dir():
         raise ValueError(f"save_dir exists and is not a directory: {dest}")
     return dest
 
 
-def _ensure_dir_0700(directory: Path) -> None:
-    """Create directory (and parents) if missing, securing newly created leaf with 0o700."""
+def _ensure_dir_0700(directory: Path, root: Path | None = None) -> None:
+    """Create directory (and parents) if missing, securing newly created dirs with 0o700."""
+    if root is not None and directory.is_relative_to(root):
+        if not root.exists():
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with contextlib.suppress(OSError):
+                os.chmod(root, 0o700)
+        cur = root
+        for part in directory.relative_to(root).parts:
+            cur = cur / part
+            if not cur.exists():
+                cur.mkdir(mode=0o700)
+                with contextlib.suppress(OSError):
+                    os.chmod(cur, 0o700)
+        return
+
     existed = directory.exists()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not existed:
@@ -2245,18 +2246,51 @@ def _ensure_dir_0700(directory: Path) -> None:
 
 
 def _atomic_write_bytes(path: str | Path, data: bytes) -> str:
-    """Atomically write image bytes to disk via a sibling temp file and os.replace."""
+    """Atomically write image bytes inside CAPTURE_DIR, preserving existing files unless authorized."""
     dest = _validate_save_path(path)
-    _ensure_dir_0700(dest.parent)
+    root = _resolve_capture_root()
+    _ensure_dir_0700(dest.parent, root=root)
+    if dest.is_symlink():
+        raise ValueError(f"save_path must not be a symlink: {dest}")
+
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    if _allow_overwrite():
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_name, dest)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+        return str(dest.resolve())
+
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(tmp_name, dest)
-    except Exception:
+        try:
+            os.link(tmp_name, dest)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Refusing to overwrite existing file {dest}. "
+                "Choose a new path or set AGENT_CONTROL_ALLOW_OVERWRITE=1 to authorize replacement."
+            ) from exc
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                out_fd = os.open(dest, flags, 0o600)
+            except FileExistsError as f_exc:
+                raise FileExistsError(
+                    f"Refusing to overwrite existing file {dest}. "
+                    "Choose a new path or set AGENT_CONTROL_ALLOW_OVERWRITE=1 to authorize replacement."
+                ) from f_exc
+            with os.fdopen(out_fd, "wb") as out_handle:
+                out_handle.write(data)
+    finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        raise
     return str(dest.resolve())
 
 
@@ -3061,8 +3095,6 @@ def move_and_click(
     y: int,
     button: str = "left",
     double_click: bool = False,
-    click_offset: bool | None = None,
-    target_size: int | None = None,
     fast: bool = False,
     cadence: str | None = None,
     screenshot_after_ms: int | None = None,
@@ -3070,17 +3102,13 @@ def move_and_click(
     screenshot_max_width: int = 1280,
     screenshot_grid: bool = False,
 ) -> str | list[Any]:
-    """Move cursor along a cubic Bézier curve to (x, y) via Hyprland IPC and click via ydotool.
+    """Move cursor along a cubic Bézier curve to exact (x, y) via Hyprland IPC and click via ydotool.
 
     Args:
         x: Global X coordinate to click.
         y: Global Y coordinate to click.
         button: Mouse button ('left', 'right', or 'middle').
         double_click: Whether to click twice.
-        click_offset: Optional override for 2-5px randomized click jitter.
-            None (default, auto): applies offset only inside a browser window when target_size >= 28 px.
-            True: always apply 2-5px offset. False: always click exact (x, y).
-        target_size: Optional minimum pixel dimension of the target element for auto offset margin.
         fast: Shorthand for cadence='fast'.
         cadence: Optional timing cadence ('human', 'fast', or 'minimal'/'instant').
         screenshot_after_ms: Optional post-click wait (ms) to capture and attach a JPEG verification screenshot.
@@ -3101,14 +3129,9 @@ def move_and_click(
     btn_code = _BUTTON_CODES[btn_key]
 
     start = _read_cursor_pos()
-    active_win = _try_get_active_window() if click_offset is None else None
-    apply_offset, offset_reason = should_apply_click_offset(
-        x, y, click_offset, target_size, active_win
-    )
-    target_x, target_y = pick_click_offset(x, y) if apply_offset else (x, y)
-    path = generate_bezier_path(start, (target_x, target_y), cadence=mode)
-    target_mon = _try_monitor_at_point(target_x, target_y)
-    detail = f"{'Double-click' if double_click else 'Click'} {btn_key} @ ({target_x}, {target_y})"
+    path = generate_bezier_path(start, (x, y), cadence=mode)
+    target_mon = _try_monitor_at_point(x, y)
+    detail = f"{'Double-click' if double_click else 'Click'} {btn_key} @ ({x}, {y})"
 
     with _active_action("move_and_click", detail, monitor=target_mon):
         move_err = _move_cursor_path(path)
@@ -3145,10 +3168,7 @@ def move_and_click(
 
     result_dict: dict[str, Any] = {
         "status": "ok",
-        "requested": {"x": x, "y": y},
-        "clicked": {"x": target_x, "y": target_y},
-        "click_offset_applied": apply_offset,
-        "click_offset_reason": offset_reason,
+        "clicked": {"x": x, "y": y},
         "button": btn_key,
         "double_click": double_click,
         "fast": mode in ("fast", "minimal"),
@@ -3579,16 +3599,14 @@ def scroll(
 def _perform_pointer_click(
     x: int,
     y: int,
-    click_offset: bool = False,
     mode: str = "minimal",
 ) -> str | None:
-    """Move cursor along Bezier path and fire a left click; returns suspension reason or None."""
+    """Move cursor along Bezier path to exact (x, y) and fire a left click; returns suspension reason or None."""
     reason = _check_suspended(fresh=False)
     if reason is not None:
         return reason
     start = _read_cursor_pos()
-    tx, ty = pick_click_offset(x, y) if click_offset else (x, y)
-    path = generate_bezier_path(start, (tx, ty), cadence=mode)
+    path = generate_bezier_path(start, (x, y), cadence=mode)
     move_err = _move_cursor_path(path)
     if move_err is not None:
         return move_err
@@ -3614,7 +3632,6 @@ def paginate_and_capture(
     key: str | None = None,
     modifiers: str = "",
     click: list[int] | None = None,
-    click_offset: bool = False,
     click_text: str | None = None,
     click_region: list[int] | None = None,
     max_steps: Annotated[
@@ -3724,6 +3741,15 @@ def paginate_and_capture(
         clean_prefix = _validate_filename_prefix(filename_prefix)
         save_dir_path = _validate_save_dir(save_dir)
 
+    ext = _format_to_ext(eff_fmt)
+    if save_dir_path is not None and not _allow_overwrite():
+        first_file = save_dir_path / f"{clean_prefix}0001.{ext}"
+        if first_file.exists() or first_file.is_symlink():
+            raise FileExistsError(
+                f"Refusing to overwrite existing file {first_file}. "
+                "Choose a new filename_prefix/save_dir or set AGENT_CONTROL_ALLOW_OVERWRITE=1 to authorize replacement."
+            )
+
     pre_block = _check_suspended(fresh=True)
     if pre_block is not None:
         early_payload: dict[str, Any] = {
@@ -3740,9 +3766,8 @@ def paginate_and_capture(
         return json.dumps(early_payload, indent=2)
 
     if save_dir_path is not None:
-        _ensure_dir_0700(save_dir_path)
+        _ensure_dir_0700(save_dir_path, root=_resolve_capture_root())
 
-    ext = _format_to_ext(eff_fmt)
     step = max(10, int(grid_step))
     img_objs: list[FastMCPImage] = []
     frame_metas: list[dict[str, Any]] = []
@@ -3818,7 +3843,7 @@ def paginate_and_capture(
                         _run_cmd(key_cmd)
                     elif click_pt is not None:
                         click_err = _perform_pointer_click(
-                            click_pt[0], click_pt[1], click_offset=click_offset, mode=mode
+                            click_pt[0], click_pt[1], mode=mode
                         )
                         if click_err is not None:
                             abort_reason = click_err
@@ -3840,7 +3865,7 @@ def paginate_and_capture(
                             break
                         m0 = matches[0]
                         click_err = _perform_pointer_click(
-                            int(m0["x"]), int(m0["y"]), click_offset=click_offset, mode=mode
+                            int(m0["x"]), int(m0["y"]), mode=mode
                         )
                         if click_err is not None:
                             abort_reason = click_err
@@ -4045,13 +4070,6 @@ def scroll_and_capture(
     if thresh <= 0.0 or thresh > 1.0:
         raise ValueError("change_threshold must be in (0, 1]")
 
-    save_dir_path: Path | None = None
-    clean_prefix = ""
-    if save_dir is not None:
-        clean_prefix = _validate_filename_prefix(filename_prefix)
-        save_dir_path = _validate_save_dir(save_dir)
-        _ensure_dir_0700(save_dir_path)
-
     mode = resolve_cadence(cadence)
     eff_max_width, eff_fmt, eff_quality = _resolve_screenshot_options(
         max_width=max_width,
@@ -4059,6 +4077,22 @@ def scroll_and_capture(
         quality=quality,
         preset=preset,
     )
+    ext = _format_to_ext(eff_fmt)
+
+    save_dir_path: Path | None = None
+    clean_prefix = ""
+    if save_dir is not None:
+        clean_prefix = _validate_filename_prefix(filename_prefix)
+        save_dir_path = _validate_save_dir(save_dir)
+        if not _allow_overwrite():
+            first_name = f"{clean_prefix}stitched.{ext}" if stitch else f"{clean_prefix}0001.{ext}"
+            first_file = save_dir_path / first_name
+            if first_file.exists() or first_file.is_symlink():
+                raise FileExistsError(
+                    f"Refusing to overwrite existing file {first_file}. "
+                    "Choose a new filename_prefix/save_dir or set AGENT_CONTROL_ALLOW_OVERWRITE=1 to authorize replacement."
+                )
+        _ensure_dir_0700(save_dir_path, root=_resolve_capture_root())
 
     dx, dy = _SCROLL_DIRS[dir_key]
     odx, ody = _SCROLL_DIRS[opp_dir]
@@ -4645,8 +4679,6 @@ def click_and_type(
     clear_existing: bool = False,
     submit: bool = False,
     use_paste: bool = False,
-    click_offset: bool | None = None,
-    target_size: int | None = None,
     fast: bool = False,
     cadence: str | None = None,
     screenshot_after_ms: int | None = None,
@@ -4654,7 +4686,7 @@ def click_and_type(
     screenshot_max_width: int = 1280,
     screenshot_grid: bool = False,
 ) -> str | list[Any]:
-    """Click a target, optionally clear existing text, type or paste text, and optionally press Enter.
+    """Click exact (x, y), optionally clear existing text, type or paste text, and optionally press Enter.
 
     Reduces multi-step form entry from 3-5 MCP round-trips into one interruptible call.
     """
@@ -4668,8 +4700,6 @@ def click_and_type(
         y=y,
         button=button,
         double_click=double_click,
-        click_offset=click_offset,
-        target_size=target_size,
         cadence=mode,
     )
     if click_res in _SUSPENDED_MSGS:
@@ -4771,8 +4801,8 @@ def run_actions(
     """Execute a batch macro of desktop actions in a single MCP turn, checking STOP_FILE ($XDG_RUNTIME_DIR/agent-control/stop) before every step.
 
     Supported step dicts (keyed by "action"):
-      - {"action": "click", "x": int, "y": int, ...optional button/double_click/click_offset/target_size/fast/cadence}
-      - {"action": "click_text", "query": str, ...optional region/monitor/near/below_text/above_text/occurrence/match_mode/case_sensitive/preprocess/normalize_separators/button/double_click/click_offset/target_size/fast/cadence}
+      - {"action": "click", "x": int, "y": int, ...optional button/double_click/fast/cadence}
+      - {"action": "click_text", "query": str, ...optional region/monitor/near/below_text/above_text/occurrence/match_mode/case_sensitive/preprocess/normalize_separators/button/double_click/fast/cadence}
       - {"action": "drag", "start_x": int, "start_y": int, "end_x": int, "end_y": int, ...optional button/fast/cadence/hold_ms}
       - {"action": "type", "text": str, ...optional fast/cadence}
       - {"action": "paste", "text": str, ...optional restore_clipboard}
@@ -4836,8 +4866,6 @@ def run_actions(
                     y=int(step["y"]),
                     button=str(step.get("button", "left")),
                     double_click=bool(step.get("double_click", False)),
-                    click_offset=step.get("click_offset"),
-                    target_size=step.get("target_size"),
                     fast=bool(step.get("fast", False)),
                     cadence=step_cadence,
                 )
@@ -4877,8 +4905,6 @@ def run_actions(
                     y=int(match["y"]),
                     button=str(step.get("button", "left")),
                     double_click=bool(step.get("double_click", False)),
-                    click_offset=step.get("click_offset"),
-                    target_size=step.get("target_size", match["target_size"]),
                     fast=bool(step.get("fast", False)),
                     cadence=step_cadence,
                 )
@@ -5149,6 +5175,8 @@ def get_desktop_state() -> str:
             "loaded_mtime": SERVER_LOADED_MTIME,
             "disk_mtime": disk_mtime,
             "stale": disk_mtime > SERVER_LOADED_MTIME,
+            "capture_dir": str(CAPTURE_DIR.expanduser().resolve(strict=False)),
+            "allow_overwrite": _allow_overwrite(),
         },
     }
     return json.dumps(state, indent=2)

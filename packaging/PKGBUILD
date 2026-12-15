@@ -1,6 +1,6 @@
 # Maintainer: toastdevv <https://github.com/toastdevv>
 pkgname=agent-desktop-control
-pkgver=1.8.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc='Hyprland (Wayland) desktop automation MCP server and Omarchy Quattro kill-switch widget'
 arch=('any')
@@ -22,7 +22,7 @@ optdepends=(
 )
 install=agent-desktop-control.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Pin exact archive sha256 with `updpkgsums` after publishing tag v$pkgver.
+# Pin exact archive sha256 via GitHub Actions or updpkgsums after publishing tag v$pkgver.
 sha256sums=('2bebc9633daac939db99225f45caf0cda676ec337f6a4c7f596bc3e6fb713985')
 
 package() {
