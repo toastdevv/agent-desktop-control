@@ -1,0 +1,120 @@
+name: Pin PKGBUILD SHA-256
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to pin (e.g. v1.8.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pin-pkgbuild
+  cancel-in-progress: false
+
+jobs:
+  pin-pkgbuild:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Resolve and validate release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag '$TAG' (expected vX.Y.Z)." >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Verify PKGBUILD pkgver matches tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          PKGVER=$(sed -n 's/^pkgver=//p' packaging/PKGBUILD | head -n 1)
+          if [[ "$PKGVER" != "$VERSION" ]]; then
+            echo "packaging/PKGBUILD has pkgver='$PKGVER', expected '$VERSION' for tag $TAG. Refusing to overwrite." >&2
+            exit 1
+          fi
+
+      - name: Compute tag archive SHA-256 and update PKGBUILD
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TARBALL_URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"
+          SHA256=$(curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$TARBALL_URL" | sha256sum | awk '{print $1}')
+          if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Unexpected SHA-256 output: '$SHA256'" >&2
+            exit 1
+          fi
+          export SHA256
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          sha = os.environ["SHA256"]
+          pkgbuild = Path("packaging/PKGBUILD")
+          text = pkgbuild.read_text(encoding="utf-8")
+
+          text, comment_count = re.subn(
+              r"(?m)^#.*(?=\nsha256sums=)",
+              "# SHA-256 verified against the published v$pkgver GitHub tag archive.",
+              text,
+              count=1,
+          )
+          text, sum_count = re.subn(
+              r"(?m)^sha256sums=\('[^']*'\)$",
+              f"sha256sums=('{sha}')",
+              text,
+              count=1,
+          )
+          if sum_count != 1:
+              raise SystemExit(f"Expected 1 sha256sums line in packaging/PKGBUILD, found {sum_count}")
+          if "'SKIP'" in text or not re.search(r"^sha256sums=\('[0-9a-f]{64}'\)$", text, re.MULTILINE):
+              raise SystemExit("Validation failed after updating packaging/PKGBUILD")
+
+          pkgbuild.write_text(text, encoding="utf-8")
+          print(f"Pinned packaging/PKGBUILD sha256sums={sha} (comment_updated={comment_count == 1})")
+          PY
+
+      - name: Commit and push updated PKGBUILD
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- packaging/PKGBUILD; then
+            echo "packaging/PKGBUILD already pins the verified SHA-256 for $TAG."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging/PKGBUILD
+          git commit -m "chore(packaging): pin verified sha256sum for ${TAG} release archive"
+          git push origin HEAD:main
