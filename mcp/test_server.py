@@ -474,6 +474,7 @@ class TestToolsWithMocks(unittest.TestCase):
             self.assertEqual(server.hotkey("SUPER", "K"), "ABORTED_BY_USER")
             self.assertEqual(server.scroll("down", 5), "ABORTED_BY_USER")
             self.assertEqual(server.scroll_and_capture("down", 5, steps=2), "ABORTED_BY_USER")
+            self.assertEqual(server.read_text(), "ABORTED_BY_USER")
             pag_abort = json.loads(server.paginate_and_capture(key="Down"))
             self.assertEqual(pag_abort["status"], "ABORTED_BY_USER")
             self.assertEqual(pag_abort["stopped_reason"], "aborted")
@@ -1973,6 +1974,64 @@ class TestToolsWithMocks(unittest.TestCase):
             self.assertLessEqual(ln0["y"], 1080)
             self.assertFalse(payload["agent_stopped"])
 
+    def test_read_text_enforces_halt_before_capture_and_before_return(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        im = Image.new("RGB", (300, 60), (28, 30, 36))
+        ImageDraw.Draw(im).text((30, 18), "Secret Banner", fill=(225, 228, 234), font=ImageFont.load_default(size=18))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        text_png = buf.getvalue()
+        real_run = server._run_cmd
+
+        # 1) Pre-capture Halt on an unlocked desktop: refuses immediately before grim/tesseract
+        self.stop_file.touch()
+        with mock.patch.object(server, "_run_cmd") as run_mock:
+            self.assertEqual(server.read_text(region=[0, 0, 300, 60]), "ABORTED_BY_USER")
+            self.assertEqual(server.read_text(window="0xbbb222"), "ABORTED_BY_USER")
+            run_mock.assert_not_called()
+        self.stop_file.unlink()
+
+        # 2) Halt engaged during grim capture -> aborts before running tesseract
+        tess_calls = {"n": 0}
+
+        def halt_during_grim(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                self.stop_file.touch()
+                return SimpleNamespace(stdout=text_png, stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                tess_calls["n"] += 1
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(server, "_run_cmd", side_effect=halt_during_grim):
+            mid_res = server.read_text(region=[0, 0, 300, 60])
+        self.assertEqual(mid_res, "ABORTED_BY_USER")
+        self.assertEqual(tess_calls["n"], 0)
+        self.stop_file.unlink()
+
+        # 3) Halt engaged during tesseract OCR -> aborts before returning recognized desktop text
+        def halt_during_tesseract(
+            args: list[str], binary: bool = False, check: bool = True, input_data: object = None
+        ) -> SimpleNamespace:
+            if args[:3] == ["hyprctl", "monitors", "-j"]:
+                return SimpleNamespace(stdout=json.dumps(SAMPLE_MONITORS_RAW), stderr="", returncode=0)
+            if args[0] == "grim":
+                return SimpleNamespace(stdout=text_png, stderr=b"", returncode=0)
+            if args[0] == "tesseract":
+                self.stop_file.touch()
+                return real_run(args, binary=binary, check=check, input_data=input_data)
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(server, "_run_cmd", side_effect=halt_during_tesseract):
+            post_res = server.read_text(region=[0, 0, 300, 60])
+        self.assertEqual(post_res, "ABORTED_BY_USER")
+        self.assertNotIn("Secret", post_res)
+
     def test_direct_disk_save_path_and_save_dir(self) -> None:
         raw_png = _make_png(640, 480)
 
@@ -2651,15 +2710,16 @@ class TestFastMCPRegistrationAndStdio(unittest.TestCase):
                 server._LOGIND_UNLOCKED_CACHE_UNTIL = 0.0
                 asyncio.run(_exercise())
 
-                # Verify screenshot(after_ms=...) returning ABORTED_BY_USER string also serializes cleanly
+                # Verify screenshot(after_ms=...) and read_text() returning ABORTED_BY_USER serialize cleanly
                 stop_f.touch()
 
-                async def _aborted() -> str:
+                async def _aborted() -> tuple[str, str]:
                     async with Client(server.mcp) as client:
-                        res = await client.call_tool("screenshot", {"after_ms": 200})
-                        return res.content[0].text
+                        res_ss = await client.call_tool("screenshot", {"after_ms": 200})
+                        res_rt = await client.call_tool("read_text", {})
+                        return res_ss.content[0].text, res_rt.content[0].text
 
-                self.assertEqual(asyncio.run(_aborted()), "ABORTED_BY_USER")
+                self.assertEqual(asyncio.run(_aborted()), ("ABORTED_BY_USER", "ABORTED_BY_USER"))
 
                 # Verify SESSION_LOCKED and SESSION_LOCK_UNVERIFIABLE serialize cleanly across dual-return tools
                 stop_f.unlink()

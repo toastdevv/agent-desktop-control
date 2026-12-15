@@ -26,7 +26,7 @@ from fastmcp.utilities.types import Image as FastMCPImage
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
 from pydantic import Field
 
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.0.1"
 SERVER_FILE = Path(__file__).resolve()
 SERVER_STARTED_AT = int(time.time())
 SERVER_LOADED_MTIME = SERVER_FILE.stat().st_mtime
@@ -1812,6 +1812,7 @@ def _capture_raw_image(
     region: list[int] | None = None,
     window: str | None = None,
     workspace: str | None = None,
+    allow_manual_stop: bool = True,
 ) -> tuple[Image.Image, bytes | None, dict[str, Any]]:
     """Capture raw PIL image + metadata for monitor/region, window, or (in)active workspace."""
     clean_window = window.strip() if window is not None else None
@@ -1834,7 +1835,7 @@ def _capture_raw_image(
     # Mode 1: standard monitor / all / global region capture
     if clean_window is None and clean_workspace is None:
         target = resolve_capture_target(monitors, monitor, region)
-        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=allow_manual_stop)
         if lock_block is not None:
             raise _SessionSuspendedError(lock_block)
         proc = _run_cmd(target["grim_args"], binary=True)
@@ -1857,7 +1858,7 @@ def _capture_raw_image(
                 f"unvisited workspace, visit that workspace once first."
             )
 
-        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=allow_manual_stop)
         if lock_block is not None:
             raise _SessionSuspendedError(lock_block)
         pil_img, raw_png = _capture_toplevel_image(ident)
@@ -1917,7 +1918,7 @@ def _capture_raw_image(
     )
     if active_mon is not None:
         target = resolve_capture_target(monitors, monitor=active_mon["name"], region=region)
-        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=allow_manual_stop)
         if lock_block is not None:
             raise _SessionSuspendedError(lock_block)
         proc = _run_cmd(target["grim_args"], binary=True)
@@ -1949,7 +1950,7 @@ def _capture_raw_image(
                 f"on inactive workspace {clean_workspace!r}. If spawned silently, visit that "
                 f"workspace once first."
             )
-        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=allow_manual_stop)
         if lock_block is not None:
             raise _SessionSuspendedError(lock_block)
         pil_img, raw_png = _capture_toplevel_image(ident)
@@ -2038,7 +2039,7 @@ def _capture_raw_image(
     warnings: list[str] = []
     captured_windows: list[dict[str, Any]] = []
     for w in ordered:
-        lock_block = _check_suspended(fresh=False, allow_manual_stop=True)
+        lock_block = _check_suspended(fresh=False, allow_manual_stop=allow_manual_stop)
         if lock_block is not None:
             raise _SessionSuspendedError(lock_block)
         ident = _match_toplevel_identifier(w, toplevels)
@@ -3001,8 +3002,10 @@ def read_text(
     Supports region crops, inactive windows/workspaces via `grim -T`, and automatic
     dark-mode inversion + 2x small-crop upscaling (`preprocess='auto'`). Ideal for reading
     short UI indicators, slide counters, status bars, or headers without vision tokens.
+    Enforces STOP_FILE (manual Halt) and session-lock checks before capture, before OCR,
+    and before returning recognized text.
     """
-    pre_block = _check_suspended(fresh=True, allow_manual_stop=True)
+    pre_block = _check_suspended(fresh=True)
     if pre_block is not None:
         return pre_block
 
@@ -3020,9 +3023,14 @@ def read_text(
             region=region,
             window=window,
             workspace=workspace,
+            allow_manual_stop=False,
         )
     except _SessionSuspendedError as exc:
         return exc.reason_code
+
+    mid_block = _check_suspended(fresh=False)
+    if mid_block is not None:
+        return mid_block
 
     ocr_img, _, preprocess_used = _preprocess_image_for_ocr(
         pil_img, preprocess=prep_mode, allow_upscale=True
@@ -3041,6 +3049,10 @@ def read_text(
         min_confidence=min_confidence,
     )
     full_text = "\n".join(ln["text"] for ln in lines)
+
+    post_block = _check_suspended(fresh=False)
+    if post_block is not None:
+        return post_block
 
     capture_meta: dict[str, Any] = {
         "capture_mode": target.get("capture_mode", "monitor"),
